@@ -20,7 +20,8 @@ class CameraHardwareProfiler(private val context: Context) {
         val hasConcurrentFeatureFlag: Boolean,
         val concurrentPairs: List<Set<String>>,
         val lenses: List<CameraLensDescriptor>,
-        val primaryBackCamera: CameraLensDescriptor?,
+        val concurrentBackCamera: CameraLensDescriptor?,
+        val proUltraZoomBackCamera: CameraLensDescriptor?,
         val primaryFrontCamera: CameraLensDescriptor?,
         val extraBackCameras: List<CameraLensDescriptor>
     )
@@ -32,7 +33,7 @@ class CameraHardwareProfiler(private val context: Context) {
         } catch (_: Throwable) {
         }
 
-        // Probe auxiliary IDs 2..6 safely in case HyperOS exposes standalone tele/ultrawide lenses
+        // Probe auxiliary IDs 2..6 safely (Xiaomi 15T Pro exposes 2=23mm, 3=15mm, 4=114mm, 5=100x Logical)
         for (auxId in 2..6) {
             val idStr = auxId.toString()
             if (!discoveredIds.contains(idStr)) {
@@ -63,7 +64,6 @@ class CameraHardwareProfiler(private val context: Context) {
             val desc = buildDescriptor(id)
             if (desc != null) {
                 descriptors.add(desc)
-                // Also inspect physical sub-cameras if exposed by logical multi-camera
                 for (physId in desc.physicalSubIds) {
                     if (descriptors.none { it.cameraId == physId }) {
                         buildDescriptor(physId, isSubCamera = true)?.let { subDesc ->
@@ -79,14 +79,36 @@ class CameraHardwareProfiler(private val context: Context) {
         val backLenses = descriptors.filter { it.lensFacing == CameraCharacteristics.LENS_FACING_BACK }
         val frontLenses = descriptors.filter { it.lensFacing == CameraCharacteristics.LENS_FACING_FRONT }
 
-        val primaryBack = backLenses.firstOrNull { it.isLogicalMultiCamera }
-            ?: backLenses.firstOrNull { it.cameraId == "0" }
-            ?: backLenses.firstOrNull()
+        // Select officially certified HAL concurrent pair (e.g., {0, 1} on Xiaomi 15T Pro)
+        var concBack: CameraLensDescriptor? = null
+        var concFront: CameraLensDescriptor? = null
+        for (pair in concurrentPairs) {
+            val b = backLenses.firstOrNull { pair.contains(it.cameraId) }
+            val f = frontLenses.firstOrNull { pair.contains(it.cameraId) }
+            if (b != null && f != null) {
+                concBack = b
+                concFront = f
+                break
+            }
+        }
 
-        val primaryFront = frontLenses.firstOrNull { it.cameraId == "1" }
-            ?: frontLenses.firstOrNull()
+        if (concBack == null) {
+            concBack = backLenses.firstOrNull { it.cameraId == "0" }
+                ?: backLenses.firstOrNull { it.isLogicalMultiCamera }
+                ?: backLenses.firstOrNull()
+        }
+        if (concFront == null) {
+            concFront = frontLenses.firstOrNull { it.cameraId == "1" }
+                ?: frontLenses.firstOrNull()
+        }
 
-        val extraBacks = backLenses.filter { it.cameraId != primaryBack?.cameraId }
+        // For Single Pro Back mode, prefer the highest-zoom logical multi-camera (e.g. ID 5 with 0.6x-100x on Xiaomi 15T Pro)
+        val proUltraBack = backLenses
+            .filter { it.isLogicalMultiCamera }
+            .maxByOrNull { it.maxZoom }
+            ?: concBack
+
+        val extraBacks = backLenses.filter { it.cameraId != concBack?.cameraId }
 
         return HardwareProfile(
             deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
@@ -98,8 +120,9 @@ class CameraHardwareProfiler(private val context: Context) {
             hasConcurrentFeatureFlag = hasConcurrentFlag,
             concurrentPairs = concurrentPairs,
             lenses = descriptors,
-            primaryBackCamera = primaryBack,
-            primaryFrontCamera = primaryFront,
+            concurrentBackCamera = concBack,
+            proUltraZoomBackCamera = proUltraBack,
+            primaryFrontCamera = concFront,
             extraBackCameras = extraBacks
         )
     }
@@ -161,6 +184,8 @@ class CameraHardwareProfiler(private val context: Context) {
                 }
             }
 
+            val afModes = (chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)).toList()
+
             val isoRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val isoRange = if (isoRangeObj != null) {
                 isoRangeObj.lower..isoRangeObj.upper
@@ -209,6 +234,7 @@ class CameraHardwareProfiler(private val context: Context) {
                 supportsPreviewStabilization = supportsPreviewStab,
                 supportsManualSensor = supportsManual,
                 supportsHlg10 = supportsHlg10,
+                afAvailableModes = afModes,
                 isoRange = isoRange,
                 exposureNsRange = expRange,
                 minFocusDistance = minFocusDist,
@@ -227,27 +253,17 @@ class CameraHardwareProfiler(private val context: Context) {
         sb.appendLine("Dispositivo: ${profile.deviceModel}")
         sb.appendLine("Procesador / ISP: ${profile.socHardware}")
         sb.appendLine("Android SDK: ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
-        sb.appendLine(
-            "Flag Concurrent Oficial: ${if (profile.hasConcurrentFeatureFlag) "SÍ" else "Oculto por ROM (Apertura Directa Camera2 activa)"}"
-        )
-        if (profile.concurrentPairs.isNotEmpty()) {
-            sb.appendLine("Pares Concurrentes HAL: ${profile.concurrentPairs.joinToString { it.toString() }}")
-        } else {
-            sb.appendLine("Pares Concurrentes HAL: No declarados en manifiesto ROM -> Motor Dual Directo habilitado")
-        }
+        sb.appendLine("Concurrent HAL: ${if (profile.hasConcurrentFeatureFlag) "SÍ" else "No"} · Pares: ${profile.concurrentPairs}")
+        sb.appendLine("Dual B+F: ID ${profile.concurrentBackCamera?.cameraId} + ID ${profile.primaryFrontCamera?.cameraId}")
+        sb.appendLine("Pro 100x: ID ${profile.proUltraZoomBackCamera?.cameraId} (${"%.0f".format(profile.proUltraZoomBackCamera?.maxZoom ?: 10f)}x)")
         sb.appendLine("")
-        sb.appendLine("Cámaras y Ópticas Detectadas (${profile.lenses.size}):")
+        sb.appendLine("Ópticas Detectadas (${profile.lenses.size}):")
         for (lens in profile.lenses) {
-            val lvl = when (lens.hardwareLevel) {
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3 (Pro RAW/Manual)"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-                else -> "LEGACY"
-            }
+            val afTag = if (lens.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) "PDAF" else "FF"
             sb.appendLine("• ${lens.summaryLabel}")
-            sb.appendLine("   Nivel: $lvl | OIS: ${if (lens.supportsOis) "Sí" else "No"} | EIS: ${if (lens.supportsVideoStabilization) "Sí" else "No"} | HLG10: ${if (lens.supportsHlg10) "Sí" else "No"}")
+            sb.appendLine("   OIS:${if (lens.supportsOis) "Sí" else "No"} | EIS:${if (lens.supportsVideoStabilization) "Sí" else "No"} | AF:$afTag | HLG10:${if (lens.supportsHlg10) "Sí" else "No"}")
             if (lens.physicalSubIds.isNotEmpty()) {
-                sb.appendLine("   Sub-lentes físicos expuestos: ${lens.physicalSubIds.joinToString(", ")}")
+                sb.appendLine("   Sub-lentes físicos: ${lens.physicalSubIds.joinToString(", ")}")
             }
         }
         return sb.toString().trim()

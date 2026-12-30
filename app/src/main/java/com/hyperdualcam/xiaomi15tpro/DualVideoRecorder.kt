@@ -10,8 +10,8 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import android.media.MediaScannerConnection
 import android.media.MediaRecorder
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -38,11 +38,13 @@ class DualVideoRecorder(
     data class SavedMediaItem(
         val uri: Uri,
         val displayName: String,
-        val isVideo: Boolean
+        val isVideo: Boolean,
+        val roleLabel: String = ""
     )
 
     private class StreamEncoderPipe(
         val tag: String,
+        val roleLabel: String,
         val tempFile: File,
         val finalDisplayName: String,
         val width: Int,
@@ -56,13 +58,18 @@ class DualVideoRecorder(
         var audioCodec: MediaCodec? = null
         var inputSurface: Surface? = null
         var muxer: MediaMuxer? = null
+        var actualWidth: Int = width
+        var actualHeight: Int = height
+
         @Volatile var videoTrackIndex: Int = -1
         @Volatile var audioTrackIndex: Int = -1
         @Volatile var muxerStarted: Boolean = false
+        @Volatile var writtenVideoFrames: Int = 0
+        private var lastVideoPtsUs: Long = -1L
+        private var lastAudioPtsUs: Long = -1L
         val muxerLock = Any()
 
         fun prepare() {
-            // Try preferred codec (HEVC H.265 or AVC H.264), fallback automatically to AVC H.264
             val vCodecAndFormat = createVideoEncoderWithFallback(width, height, fps, bitrateBps, preferredMime)
             videoCodec = vCodecAndFormat.first
             inputSurface = videoCodec!!.createInputSurface()
@@ -83,9 +90,6 @@ class DualVideoRecorder(
             muxer = m
         }
 
-        var actualWidth: Int = width
-        var actualHeight: Int = height
-
         private fun createVideoEncoderWithFallback(
             w: Int,
             h: Int,
@@ -96,9 +100,9 @@ class DualVideoRecorder(
             data class EncCandidate(val mime: String, val w: Int, val h: Int, val bitrate: Int, val fps: Int)
             val candidates = listOf(
                 EncCandidate(mime, w, h, bitrate, fps),
-                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, w, h, bitrate.coerceAtMost(35_000_000), 30),
-                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, 1080, 1920, 24_000_000, 30),
-                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 1280, 12_000_000, 30)
+                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, w, h, bitrate.coerceAtMost(30_000_000), 30),
+                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, 1080, 1920, 20_000_000, 30),
+                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 1280, 10_000_000, 30)
             )
             var lastErr: Throwable? = null
             for (cand in candidates) {
@@ -123,7 +127,7 @@ class DualVideoRecorder(
                     lastErr = t
                 }
             }
-            throw RuntimeException("No se pudo inicializar el codificador de video: ${lastErr?.message}")
+            throw RuntimeException("No se pudo iniciar codificador ($tag): ${lastErr?.message}")
         }
 
         fun feedAudioPcm(pcmBytes: ByteArray, length: Int, ptsUs: Long, endOfStream: Boolean) {
@@ -159,7 +163,7 @@ class DualVideoRecorder(
                     break
                 }
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!sendEos || ++eosSpin > 12) break
+                    if (!sendEos || ++eosSpin > 14) break
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     synchronized(muxerLock) {
                         if (!muxerStarted && videoTrackIndex < 0) {
@@ -175,10 +179,15 @@ class DualVideoRecorder(
                     if (info.size > 0 && encoded != null) {
                         synchronized(muxerLock) {
                             if (muxerStarted && videoTrackIndex >= 0) {
+                                if (info.presentationTimeUs <= lastVideoPtsUs) {
+                                    info.presentationTimeUs = lastVideoPtsUs + 1_000L
+                                }
+                                lastVideoPtsUs = info.presentationTimeUs
                                 encoded.position(info.offset)
                                 encoded.limit(info.offset + info.size)
                                 try {
                                     muxer?.writeSampleData(videoTrackIndex, encoded, info)
+                                    writtenVideoFrames++
                                 } catch (_: Throwable) {
                                 }
                             }
@@ -217,6 +226,10 @@ class DualVideoRecorder(
                     if (info.size > 0 && encoded != null) {
                         synchronized(muxerLock) {
                             if (muxerStarted && audioTrackIndex >= 0) {
+                                if (info.presentationTimeUs <= lastAudioPtsUs) {
+                                    info.presentationTimeUs = lastAudioPtsUs + 1_000L
+                                }
+                                lastAudioPtsUs = info.presentationTimeUs
                                 encoded.position(info.offset)
                                 encoded.limit(info.offset + info.size)
                                 try {
@@ -316,6 +329,7 @@ class DualVideoRecorder(
     @SuppressLint("MissingPermission")
     fun startRecording(
         saveMode: RecordSaveMode,
+        dualActive: Boolean,
         quality: VideoQualityPreset,
         codecChoice: VideoCodecChoice,
         bitrateMbps: Int,
@@ -326,68 +340,108 @@ class DualVideoRecorder(
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val cacheDir = File(context.cacheDir, "recordings").apply { mkdirs() }
 
-        val separateDual = saveMode == RecordSaveMode.SEPARATE_DUAL_MP4
-        val encW = if (separateDual) minOf(quality.width, 1080) else quality.width
-        val encH = if (separateDual) minOf(quality.height, 1920) else quality.height
-        val fps = if (separateDual) 30 else quality.fps
-        val bitrateBps = (if (separateDual) bitrateMbps.coerceAtMost(35) else bitrateMbps) * 1_000_000
+        // Effective recording modes:
+        // In single-camera mode, always record 1 full-quality MP4.
+        // In dual-camera mode, support: ALL_THREE_MP4 (Combined + CamA + CamB), COMBINED_SINGLE_MP4, or SEPARATE_DUAL_MP4.
+        val wantCombined = !dualActive ||
+            saveMode == RecordSaveMode.COMBINED_SINGLE_MP4 ||
+            saveMode == RecordSaveMode.ALL_THREE_MP4
+        val wantSeparate = dualActive &&
+            (saveMode == RecordSaveMode.SEPARATE_DUAL_MP4 || saveMode == RecordSaveMode.ALL_THREE_MP4)
+
+        val multiInstance = wantSeparate
+        val combW = if (multiInstance) minOf(quality.width, 1080) else quality.width
+        val combH = if (multiInstance) minOf(quality.height, 1920) else quality.height
+        val sepW = minOf(quality.width, 1080)
+        val sepH = minOf(quality.height, 1920)
+        val fps = if (multiInstance) 30 else quality.fps
+        val combBitrate = (if (multiInstance) bitrateMbps.coerceAtMost(28) else bitrateMbps) * 1_000_000
+        val sepBitrate = bitrateMbps.coerceAtMost(24) * 1_000_000
 
         recordWorkerThread = thread(name = "DualMuxerWorker") {
             val pipes = mutableListOf<StreamEncoderPipe>()
+            var combinedPipe: StreamEncoderPipe? = null
+            var pipeA: StreamEncoderPipe? = null
+            var pipeB: StreamEncoderPipe? = null
             var audioRecord: AudioRecord? = null
+
             try {
-                if (separateDual) {
-                    val pipeA = StreamEncoderPipe(
+                if (wantCombined) {
+                    val fileName = if (dualActive) {
+                        "HDC_15TPro_Combinado_$stamp.mp4"
+                    } else {
+                        "HDC_15TPro_Pro_$stamp.mp4"
+                    }
+                    combinedPipe = StreamEncoderPipe(
+                        tag = "COMB",
+                        roleLabel = if (dualActive) "Combinado" else "Pro",
+                        tempFile = File(cacheDir, "temp_COMB_$stamp.mp4"),
+                        finalDisplayName = fileName,
+                        width = combW,
+                        height = combH,
+                        fps = fps,
+                        bitrateBps = combBitrate,
+                        preferredMime = codecChoice.mimeType,
+                        orientationHint = orientationHintDegrees
+                    ).apply { prepare() }
+                    pipes.add(combinedPipe)
+                }
+
+                if (wantSeparate) {
+                    pipeA = StreamEncoderPipe(
                         tag = "CAMA",
+                        roleLabel = "Trasera A",
                         tempFile = File(cacheDir, "temp_A_$stamp.mp4"),
-                        finalDisplayName = "HDC_15TPro_CamA_$stamp.mp4",
-                        width = encW,
-                        height = encH,
-                        fps = fps,
-                        bitrateBps = bitrateBps,
+                        finalDisplayName = "HDC_15TPro_TraseraA_$stamp.mp4",
+                        width = sepW,
+                        height = sepH,
+                        fps = 30,
+                        bitrateBps = sepBitrate,
                         preferredMime = codecChoice.mimeType,
                         orientationHint = orientationHintDegrees
-                    )
-                    val pipeB = StreamEncoderPipe(
-                        tag = "CAMB",
-                        tempFile = File(cacheDir, "temp_B_$stamp.mp4"),
-                        finalDisplayName = "HDC_15TPro_CamB_$stamp.mp4",
-                        width = encW,
-                        height = encH,
-                        fps = fps,
-                        bitrateBps = bitrateBps,
-                        preferredMime = codecChoice.mimeType,
-                        orientationHint = orientationHintDegrees
-                    )
-                    pipeA.prepare()
-                    pipeB.prepare()
+                    ).apply { prepare() }
                     pipes.add(pipeA)
-                    pipes.add(pipeB)
-                    compositor.attachSeparateRecorderSurfaces(
-                        pipeA.inputSurface!!,
-                        pipeB.inputSurface!!,
-                        pipeA.actualWidth,
-                        pipeA.actualHeight
-                    ) {}
-                } else {
-                    val pipe = StreamEncoderPipe(
-                        tag = "DUAL",
-                        tempFile = File(cacheDir, "temp_DUAL_$stamp.mp4"),
-                        finalDisplayName = "HDC_15TPro_Dual_$stamp.mp4",
-                        width = encW,
-                        height = encH,
-                        fps = fps,
-                        bitrateBps = bitrateBps,
-                        preferredMime = codecChoice.mimeType,
-                        orientationHint = orientationHintDegrees
-                    )
-                    pipe.prepare()
-                    pipes.add(pipe)
-                    compositor.attachCombinedRecorderSurface(
-                        pipe.inputSurface!!,
-                        pipe.actualWidth,
-                        pipe.actualHeight
-                    ) {}
+
+                    try {
+                        pipeB = StreamEncoderPipe(
+                            tag = "CAMB",
+                            roleLabel = "Frontal B",
+                            tempFile = File(cacheDir, "temp_B_$stamp.mp4"),
+                            finalDisplayName = "HDC_15TPro_FrontalB_$stamp.mp4",
+                            width = sepW,
+                            height = sepH,
+                            fps = 30,
+                            bitrateBps = sepBitrate,
+                            preferredMime = codecChoice.mimeType,
+                            orientationHint = orientationHintDegrees
+                        ).apply { prepare() }
+                        pipes.add(pipeB)
+                    } catch (_: Throwable) {
+                        // Graceful degradation if hardware encoder runs out of instances
+                        pipeB = null
+                    }
+                }
+
+                val attachLatch = Object()
+                var attached = false
+                compositor.attachRecorderSurfaces(
+                    combinedSurface = combinedPipe?.inputSurface,
+                    combinedW = combinedPipe?.actualWidth ?: combW,
+                    combinedH = combinedPipe?.actualHeight ?: combH,
+                    surfaceA = pipeA?.inputSurface,
+                    surfaceB = pipeB?.inputSurface,
+                    separateW = pipeA?.actualWidth ?: sepW,
+                    separateH = pipeA?.actualHeight ?: sepH
+                ) {
+                    synchronized(attachLatch) {
+                        attached = true
+                        attachLatch.notifyAll()
+                    }
+                }
+                synchronized(attachLatch) {
+                    if (!attached) {
+                        try { attachLatch.wait(500) } catch (_: Throwable) {}
+                    }
                 }
 
                 val sampleRate = 48000
@@ -422,7 +476,6 @@ class DualVideoRecorder(
                     if (audioReady && audioRecord != null) {
                         val bytesRead = audioRecord.read(byteBuf, 0, byteBuf.size)
                         if (bytesRead > 0) {
-                            // Calculate live VU meter dB from PCM16 little-endian bytes
                             val samples = bytesRead / 2
                             for (i in 0 until samples) {
                                 val lo = byteBuf[i * 2].toInt() and 0xFF
@@ -435,7 +488,6 @@ class DualVideoRecorder(
                             }
                         }
                     } else {
-                        // Feed silence if microphone permission was denied so muxer still starts cleanly
                         byteBuf.fill(0)
                         for (p in pipes) {
                             p.feedAudioPcm(byteBuf, 2048, ptsUs, endOfStream = false)
@@ -448,7 +500,6 @@ class DualVideoRecorder(
                     }
                 }
 
-                // Finalize cleanly
                 val endPtsUs = System.nanoTime() / 1000L
                 val empty = ByteArray(256)
                 for (p in pipes) {
@@ -478,9 +529,9 @@ class DualVideoRecorder(
                 val savedList = mutableListOf<SavedMediaItem>()
                 for (p in pipes) {
                     p.stopAndRelease()
-                    if (p.tempFile.exists() && p.tempFile.length() > 1024L) {
+                    if (p.tempFile.exists() && p.tempFile.length() > 1024L && p.writtenVideoFrames > 0) {
                         publishVideoToMediaStore(p.tempFile, p.finalDisplayName)?.let { uri ->
-                            savedList.add(SavedMediaItem(uri, p.finalDisplayName, isVideo = true))
+                            savedList.add(SavedMediaItem(uri, p.finalDisplayName, isVideo = true, roleLabel = p.roleLabel))
                         }
                     }
                     try { p.tempFile.delete() } catch (_: Throwable) {}
@@ -518,7 +569,7 @@ class DualVideoRecorder(
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             }
-            SavedMediaItem(uri, fileName, isVideo = false)
+            SavedMediaItem(uri, fileName, isVideo = false, roleLabel = "Foto Leica")
         } catch (_: Throwable) {
             null
         } finally {

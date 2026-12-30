@@ -31,7 +31,7 @@ class HyperDualApp : Application() {
                 val sw = StringWriter()
                 throwable.printStackTrace(PrintWriter(sw))
                 val fullTrace = buildString {
-                    appendLine("LeicaDual 15T Pro v1.0.1 — Diagnóstico de Error")
+                    appendLine("LeicaDual 15T Pro v2.0.0 — Diagnóstico de Error")
                     appendLine("Dispositivo: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
                     appendLine("Hilo: ${thread.name}")
                     appendLine("----------------------------------------")
@@ -106,7 +106,7 @@ class CrashReportActivity : Activity() {
         }
 
         val btnCopy = TextView(this).apply {
-            text = "📋 Copiar Error"
+            text = "Copiar Error"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             textSize = 13f
@@ -124,7 +124,7 @@ class CrashReportActivity : Activity() {
         }
 
         val btnRestart = TextView(this).apply {
-            text = "🔄 Reintentar Abrir"
+            text = "Reintentar Abrir"
             gravity = Gravity.CENTER
             setTextColor(Color.BLACK)
             textSize = 13f

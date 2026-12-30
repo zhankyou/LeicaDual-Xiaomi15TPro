@@ -10,6 +10,8 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
@@ -49,12 +51,12 @@ class DualCamera2Controller(
     private var descriptorA: CameraLensDescriptor? = null
     private var descriptorB: CameraLensDescriptor? = null
 
-    // Current configuration state
     var sessionMode: CameraSessionMode = CameraSessionMode.DUAL_BACK_FRONT
         private set
     var qualityPreset: VideoQualityPreset = VideoQualityPreset.FHD_1080P_30
         private set
-    var stabilizationMode: StabilizationMode = StabilizationMode.ULTRA_STEADY_OIS_EIS
+    // Default PURE_OPTICAL_OIS: AOSP compliant, zero EIS crop, sharpest PDAF focus on Dimensity 9400+
+    var stabilizationMode: StabilizationMode = StabilizationMode.PURE_OPTICAL_OIS
         private set
     var manualSettings: ManualProSettings = ManualProSettings()
         private set
@@ -64,9 +66,27 @@ class DualCamera2Controller(
     var zoomRatioB: Float = 1.0f
         private set
 
-    // Selected pair indices when cycling physical/extra rear lenses
+    @Volatile var lastAfStateA: Int = CaptureResult.CONTROL_AF_STATE_INACTIVE
+        private set
+
     private var rearLensPairIndex: Int = 0
     private var fallbackTried720p: Boolean = false
+
+    private val resumeContinuousAfRunnable = Runnable {
+        if (!manualSettings.isManualFocus && !manualSettings.aeAfLocked) {
+            resumeContinuousAfInternal()
+        }
+    }
+
+    private val captureCallbackA = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            result.get(CaptureResult.CONTROL_AF_STATE)?.let { lastAfStateA = it }
+        }
+    }
 
     fun start() {
         if (camThread != null) return
@@ -81,6 +101,7 @@ class DualCamera2Controller(
 
     fun stop() {
         val handler = camHandler ?: return
+        handler.removeCallbacks(resumeContinuousAfRunnable)
         handler.post {
             closeAllCamerasInternal()
             camThread?.quitSafely()
@@ -113,9 +134,9 @@ class DualCamera2Controller(
     fun setZoomA(ratio: Float) {
         val desc = descriptorA
         val clamped = if (desc != null) {
-            ratio.coerceIn(desc.minZoom, desc.maxZoom.coerceAtLeast(10f))
+            ratio.coerceIn(desc.minZoom, desc.maxZoom)
         } else {
-            ratio.coerceIn(0.6f, 20f)
+            ratio.coerceIn(0.6f, 10f)
         }
         zoomRatioA = clamped
         camHandler?.post { applyRepeatingParametersA() }
@@ -124,9 +145,9 @@ class DualCamera2Controller(
     fun setZoomB(ratio: Float) {
         val desc = descriptorB
         val clamped = if (desc != null) {
-            ratio.coerceIn(desc.minZoom, desc.maxZoom.coerceAtLeast(4f))
+            ratio.coerceIn(desc.minZoom, desc.maxZoom)
         } else {
-            ratio.coerceIn(1.0f, 4f)
+            ratio.coerceIn(1.0f, 10f)
         }
         zoomRatioB = clamped
         camHandler?.post { applyRepeatingParametersB() }
@@ -152,17 +173,43 @@ class DualCamera2Controller(
         }
     }
 
-    fun triggerTapToFocus(normX: Float, normY: Float) {
+    fun triggerTapToFocus(normX: Float, normY: Float, lockAfterFocus: Boolean = false) {
         camHandler?.post {
             val desc = descriptorA ?: return@post
             val b = builderA ?: return@post
             val s = sessionA ?: return@post
+            camHandler?.removeCallbacks(resumeContinuousAfRunnable)
+
             try {
                 val chars = cameraManager.getCameraCharacteristics(desc.cameraId)
                 val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
-                val cx = (activeRect.left + normY.coerceIn(0.05f, 0.95f) * activeRect.width()).toInt()
-                val cy = (activeRect.top + (1f - normX.coerceIn(0.05f, 0.95f)) * activeRect.height()).toInt()
-                val halfBox = (activeRect.width() * 0.07f).toInt().coerceAtLeast(60)
+
+                // Map portrait display coordinates [0..1] to sensor active array accounting for orientation & zoom
+                val sxNorm: Float
+                val syNorm: Float
+                when (desc.sensorOrientation) {
+                    270 -> {
+                        sxNorm = (1f - normY).coerceIn(0.05f, 0.95f)
+                        syNorm = (1f - normX).coerceIn(0.05f, 0.95f)
+                    }
+                    180 -> {
+                        sxNorm = (1f - normX).coerceIn(0.05f, 0.95f)
+                        syNorm = (1f - normY).coerceIn(0.05f, 0.95f)
+                    }
+                    0 -> {
+                        sxNorm = normX.coerceIn(0.05f, 0.95f)
+                        syNorm = normY.coerceIn(0.05f, 0.95f)
+                    }
+                    else -> {
+                        // Standard 90-degree rear camera orientation
+                        sxNorm = normY.coerceIn(0.05f, 0.95f)
+                        syNorm = (1f - normX).coerceIn(0.05f, 0.95f)
+                    }
+                }
+
+                val cx = (activeRect.left + sxNorm * activeRect.width()).toInt()
+                val cy = (activeRect.top + syNorm * activeRect.height()).toInt()
+                val halfBox = (minOf(activeRect.width(), activeRect.height()) * 0.08f).toInt().coerceAtLeast(80)
                 val focusRect = Rect(
                     (cx - halfBox).coerceAtLeast(activeRect.left),
                     (cy - halfBox).coerceAtLeast(activeRect.top),
@@ -172,26 +219,67 @@ class DualCamera2Controller(
                 val metering = arrayOf(MeteringRectangle(focusRect, MeteringRectangle.METERING_WEIGHT_MAX - 1))
                 val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
                 val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
-                if (maxAf > 0 && !manualSettings.isManualFocus) {
+
+                // 1. Cancel any stale AF trigger first
+                b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                s.capture(b.build(), captureCallbackA, camHandler)
+
+                // 2. Apply metering box + trigger active PDAF sweep
+                if (maxAf > 0 && !manualSettings.isManualFocus && desc.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)) {
                     b.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
                     b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-                    s.capture(b.build(), null, camHandler)
+                    s.capture(b.build(), captureCallbackA, camHandler)
                     b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                 }
                 if (maxAe > 0 && !manualSettings.isManualExposure) {
                     b.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                    b.set(CaptureRequest.CONTROL_AE_LOCK, lockAfterFocus)
                 }
-                s.setRepeatingRequest(b.build(), null, camHandler)
+
+                s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+
+                if (lockAfterFocus) {
+                    manualSettings = manualSettings.copy(aeAfLocked = true)
+                } else {
+                    // Auto-return to snappy continuous PDAF after 3.5s so focus never gets permanently stuck
+                    camHandler?.postDelayed(resumeContinuousAfRunnable, 3500L)
+                }
             } catch (_: Throwable) {
             }
         }
     }
 
+    fun unlockAeAfAndResumeContinuous() {
+        manualSettings = manualSettings.copy(aeAfLocked = false)
+        camHandler?.post { resumeContinuousAfInternal() }
+    }
+
+    private fun resumeContinuousAfInternal() {
+        val desc = descriptorA ?: return
+        val b = builderA ?: return
+        val s = sessionA ?: return
+        try {
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            s.capture(b.build(), captureCallbackA, camHandler)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            applyCommonParameters(b, desc, zoomRatioA, isPrimary = true)
+            s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun getPrimaryLensDescriptor(): CameraLensDescriptor? = descriptorA
     fun getSecondaryLensDescriptor(): CameraLensDescriptor? = descriptorB
+    fun getMaxZoomA(): Float = descriptorA?.maxZoom ?: 10f
+    fun getMinZoomA(): Float = descriptorA?.minZoom ?: 0.6f
 
     private fun closeAllCamerasInternal() {
+        camHandler?.removeCallbacks(resumeContinuousAfRunnable)
         try { sessionA?.close() } catch (_: Throwable) {}
         try { sessionB?.close() } catch (_: Throwable) {}
         try { cameraDeviceA?.close() } catch (_: Throwable) {}
@@ -209,36 +297,40 @@ class DualCamera2Controller(
         closeAllCamerasInternal()
         val profile = hardwareProfile ?: profiler.inspectHardware().also { hardwareProfile = it }
 
-        val backCam = profile.primaryBackCamera
+        val concBack = profile.concurrentBackCamera
+        val ultraBack = profile.proUltraZoomBackCamera ?: concBack
         val frontCam = profile.primaryFrontCamera
 
         when (sessionMode) {
             CameraSessionMode.SINGLE_PRO_BACK -> {
-                if (backCam == null) {
+                if (ultraBack == null) {
                     onStatusMessage("No se encontró cámara trasera")
                     return
                 }
-                descriptorA = backCam
+                descriptorA = ultraBack
                 descriptorB = null
+                zoomRatioA = zoomRatioA.coerceIn(ultraBack.minZoom, ultraBack.maxZoom)
                 compositor.dualActive = false
                 compositor.resetFrameFlags(resetA = true, resetB = true)
-                val sizeA = chooseOptimalStreamSize(backCam.cameraId, qualityPreset, isConcurrent = false)
+                val sizeA = chooseOptimalStreamSize(ultraBack.cameraId, qualityPreset, isConcurrent = false)
                 compositor.updateStreamBufferSizes(sizeA.width, sizeA.height, sizeA.width, sizeA.height)
                 openSingleCamera(
-                    cameraId = backCam.cameraId,
+                    cameraId = ultraBack.cameraId,
                     targetSurface = compositor.camASurface ?: return,
                     fps = qualityPreset.fps,
                     isPrimary = true,
                     onReady = {
-                        onActiveStateChanged(false, "MODO PRO 1x · ${sizeA.width}x${sizeA.height} @${qualityPreset.fps}fps")
+                        onActiveStateChanged(false, "PRO ID ${ultraBack.cameraId} · ${sizeA.height}p@${qualityPreset.fps}")
+                        scheduleInitialAfKick()
                     }
                 )
             }
 
             CameraSessionMode.SINGLE_PRO_FRONT -> {
-                val target = frontCam ?: backCam ?: return
+                val target = frontCam ?: concBack ?: return
                 descriptorA = target
                 descriptorB = null
+                zoomRatioA = zoomRatioA.coerceIn(target.minZoom, target.maxZoom)
                 compositor.dualActive = false
                 compositor.resetFrameFlags(resetA = true, resetB = true)
                 val sizeA = chooseOptimalStreamSize(target.cameraId, qualityPreset, isConcurrent = false)
@@ -249,56 +341,114 @@ class DualCamera2Controller(
                     fps = qualityPreset.fps.coerceAtMost(60),
                     isPrimary = true,
                     onReady = {
-                        onActiveStateChanged(false, "SELFIE 32MP PRO · ${sizeA.width}x${sizeA.height}")
+                        onActiveStateChanged(false, "SELFIE 32MP · ${sizeA.height}p")
                     }
                 )
             }
 
             CameraSessionMode.DUAL_BACK_FRONT -> {
-                if (backCam == null) return
-                descriptorA = backCam
+                if (concBack == null) return
+                descriptorA = concBack
                 descriptorB = frontCam
+                zoomRatioA = zoomRatioA.coerceIn(concBack.minZoom, concBack.maxZoom)
+                zoomRatioB = if (frontCam != null) zoomRatioB.coerceIn(frontCam.minZoom, frontCam.maxZoom) else 1.0f
                 compositor.dualActive = frontCam != null
                 compositor.resetFrameFlags(resetA = true, resetB = true)
 
                 val effectivePreset = if (use720pSafeStream) {
                     VideoQualityPreset.HD_720P_30
                 } else if (qualityPreset.width > 1440) {
-                    // Concurrent ISP streams cap reliably at 1080p/1440p 30fps
                     VideoQualityPreset.FHD_1080P_30
                 } else {
                     qualityPreset
                 }
 
-                val sizeA = chooseOptimalStreamSize(backCam.cameraId, effectivePreset, isConcurrent = true)
-                val sizeB = if (frontCam != null) {
-                    chooseOptimalStreamSize(frontCam.cameraId, effectivePreset, isConcurrent = true)
+                // Negotiate HAL-verified concurrent stream sizes so Rear ID 0 is NEVER evicted when Front ID 1 opens
+                val (sizeA, sizeB) = if (frontCam != null) {
+                    negotiateConcurrentSizes(concBack.cameraId, frontCam.cameraId, effectivePreset)
                 } else {
-                    sizeA
+                    val s = chooseOptimalStreamSize(concBack.cameraId, effectivePreset, isConcurrent = true)
+                    s to s
                 }
                 compositor.updateStreamBufferSizes(sizeA.width, sizeA.height, sizeB.width, sizeB.height)
 
                 openSingleCamera(
-                    cameraId = backCam.cameraId,
+                    cameraId = concBack.cameraId,
                     targetSurface = compositor.camASurface ?: return,
                     fps = 30,
                     isPrimary = true,
                     onReady = {
+                        scheduleInitialAfKick()
                         if (frontCam != null) {
                             openSecondaryFrontOrAuxCamera(frontCam.cameraId, sizeA, sizeB, use720pSafeStream)
                         } else {
-                            onActiveStateChanged(false, "Cámara única activa")
+                            onActiveStateChanged(false, "Cámara trasera activa")
                         }
                     }
                 )
             }
 
             CameraSessionMode.DUAL_REAR_LENSES -> {
-                if (backCam == null) return
+                val multiBack = concBack ?: ultraBack ?: return
                 compositor.resetFrameFlags(resetA = true, resetB = true)
-                openDualRearLensesInternal(profile, backCam, use720pSafeStream)
+                openDualRearLensesInternal(profile, multiBack, use720pSafeStream)
             }
         }
+    }
+
+    private fun negotiateConcurrentSizes(
+        backId: String,
+        frontId: String,
+        desired: VideoQualityPreset
+    ): Pair<Size, Size> {
+        val candidatePairs = mutableListOf<Pair<Size, Size>>()
+        val bFhd = chooseOptimalStreamSize(backId, VideoQualityPreset.FHD_1080P_30, isConcurrent = true)
+        val fFhd = chooseOptimalStreamSize(frontId, VideoQualityPreset.FHD_1080P_30, isConcurrent = true)
+        val bHd = chooseOptimalStreamSize(backId, VideoQualityPreset.HD_720P_30, isConcurrent = true)
+        val fHd = chooseOptimalStreamSize(frontId, VideoQualityPreset.HD_720P_30, isConcurrent = true)
+
+        if (desired.width >= 1080) {
+            candidatePairs.add(bFhd to fFhd)
+            candidatePairs.add(bFhd to fHd)
+        }
+        candidatePairs.add(bHd to fHd)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && camExecutor != null) {
+            val dummyCallback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {}
+                override fun onConfigureFailed(session: CameraCaptureSession) {}
+            }
+            for ((sA, sB) in candidatePairs) {
+                try {
+                    val outA = OutputConfiguration(sA, SurfaceTexture::class.java)
+                    val outB = OutputConfiguration(sB, SurfaceTexture::class.java)
+                    val cfgA = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(outA), camExecutor!!, dummyCallback)
+                    val cfgB = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(outB), camExecutor!!, dummyCallback)
+                    val supported = cameraManager.isConcurrentSessionConfigurationSupported(
+                        mapOf(backId to cfgA, frontId to cfgB)
+                    )
+                    if (supported) {
+                        return sA to sB
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return candidatePairs.first()
+    }
+
+    private fun scheduleInitialAfKick() {
+        camHandler?.postDelayed({
+            if (!manualSettings.isManualFocus && !manualSettings.aeAfLocked) {
+                val st = lastAfStateA
+                if (st == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
+                    st == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
+                    st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                ) {
+                    triggerTapToFocus(0.5f, 0.5f, lockAfterFocus = false)
+                }
+            }
+        }, 380L)
     }
 
     @SuppressLint("MissingPermission")
@@ -322,19 +472,17 @@ class DualCamera2Controller(
                             compositor.dualActive = true
                             onActiveStateChanged(
                                 true,
-                                "DUAL ACTIVO (${sizeA.height}p + ${sizeB.height}p)"
+                                "DUAL {${descriptorA?.cameraId}+${secondId}} · ${sizeA.height}p+${sizeB.height}p"
                             )
-                            onStatusMessage("Grabación Dual simultánea lista (Trasera + Frontal)")
                         },
                         onFailed = {
                             if (!already720p && !fallbackTried720p) {
                                 fallbackTried720p = true
-                                onStatusMessage("Ajustando flujo dual a 720p para compatibilidad ISP...")
                                 configureSession(sessionMode, qualityPreset, force720pFallback = true)
                             } else {
                                 compositor.dualActive = false
-                                onActiveStateChanged(false, "ISP Único · Cambio Rápido A/B")
-                                onStatusMessage("El firmware limita 2 ISPs a esta resolución; usa Swap A↔B en vivo")
+                                onActiveStateChanged(false, "ISP Único · Swap en vivo")
+                                onStatusMessage("El ISP limitó el segundo flujo a esta calidad")
                             }
                         }
                     )
@@ -353,15 +501,15 @@ class DualCamera2Controller(
                         configureSession(sessionMode, qualityPreset, force720pFallback = true)
                     } else {
                         compositor.dualActive = false
-                        onActiveStateChanged(false, "ISP Único · Cambio en vivo activo")
-                        onStatusMessage("HyperOS bloqueó el 2º sensor simultáneo (código $error). Puedes alternar cámaras sin cortar el video.")
+                        onActiveStateChanged(false, "ISP Único")
+                        onStatusMessage("Error abriendo 2ª cámara ($error)")
                     }
                 }
             }, camHandler)
         } catch (t: Throwable) {
             compositor.dualActive = false
-            onActiveStateChanged(false, "ISP Único · Cambio en vivo")
-            onStatusMessage("Aviso Camera2: ${t.localizedMessage ?: "2º sensor restringido"}")
+            onActiveStateChanged(false, "ISP Único")
+            onStatusMessage("Aviso Camera2: ${t.localizedMessage ?: "2º sensor ocupado"}")
         }
     }
 
@@ -375,13 +523,29 @@ class DualCamera2Controller(
         val surfaceB = compositor.camBSurface ?: return
         val physIds = logicalBack.physicalSubIds
 
-        // Case 1: Logical Multi-Camera with >= 2 physical sub-camera IDs (e.g. 23mm + 115mm 5x or 15mm + 23mm)
+        // Build preferred Xiaomi 15T Pro physical pairs: (Main 23mm + Tele 114mm 5x) first!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && physIds.size >= 2) {
-            val pairIdx = rearLensPairIndex % physIds.size
-            val physA = physIds[pairIdx]
-            val physB = physIds[(pairIdx + 1) % physIds.size]
+            val orderedPairs = mutableListOf<Pair<String, String>>()
+            val mainPhys = physIds.firstOrNull { id ->
+                profile.lenses.find { it.cameraId == id }?.equivalent35mm in 20..28
+            } ?: physIds[0]
+            val telePhys = physIds.firstOrNull { id ->
+                (profile.lenses.find { it.cameraId == id }?.equivalent35mm ?: 0) >= 60
+            }
+            val uwPhys = physIds.firstOrNull { id ->
+                (profile.lenses.find { it.cameraId == id }?.equivalent35mm ?: 30) <= 18
+            }
+
+            if (telePhys != null && telePhys != mainPhys) orderedPairs.add(mainPhys to telePhys)
+            if (uwPhys != null && uwPhys != mainPhys) orderedPairs.add(mainPhys to uwPhys)
+            if (uwPhys != null && telePhys != null && uwPhys != telePhys) orderedPairs.add(uwPhys to telePhys)
+            if (orderedPairs.isEmpty()) orderedPairs.add(physIds[0] to physIds[1])
+
+            val (physA, physB) = orderedPairs[rearLensPairIndex % orderedPairs.size]
+            val descPhysA = profile.lenses.find { it.cameraId == physA }
+            val descPhysB = profile.lenses.find { it.cameraId == physB }
             descriptorA = logicalBack
-            descriptorB = profile.lenses.find { it.cameraId == physB } ?: logicalBack
+            descriptorB = descPhysB ?: logicalBack
 
             val preset = if (use720pSafeStream) VideoQualityPreset.HD_720P_30 else VideoQualityPreset.FHD_1080P_30
             val streamSize = chooseOptimalStreamSize(logicalBack.cameraId, preset, isConcurrent = true)
@@ -402,17 +566,21 @@ class DualCamera2Controller(
                                 object : CameraCaptureSession.StateCallback() {
                                     override fun onConfigured(session: CameraCaptureSession) {
                                         sessionA = session
-                                        val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                                        val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                                         reqBuilder.addTarget(surfaceA)
                                         reqBuilder.addTarget(surfaceB)
+                                        reqBuilder.set(
+                                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                                            chooseBestFpsRange(logicalBack.cameraId, 30)
+                                        )
                                         builderA = reqBuilder
                                         compositor.dualActive = true
                                         applyRepeatingParametersA()
-                                        onActiveStateChanged(
-                                            true,
-                                            "DUAL ÓPTICA TRASERA (Física $physA + $physB)"
-                                        )
-                                        onStatusMessage("Doble lente trasero simultáneo activo ($physA + $physB)")
+                                        scheduleInitialAfKick()
+                                        val mmA = descPhysA?.equivalent35mm ?: 23
+                                        val mmB = descPhysB?.equivalent35mm ?: 114
+                                        onActiveStateChanged(true, "DUAL TRASERA ${mmA}mm + ${mmB}mm")
+                                        onStatusMessage("Doble óptica trasera activa (${mmA}mm + ${mmB}mm)")
                                     }
 
                                     override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -420,14 +588,14 @@ class DualCamera2Controller(
                                             fallbackTried720p = true
                                             openDualRearLensesInternal(profile, logicalBack, true)
                                         } else {
-                                            tryAuxRearCamerasOrFallback(profile, logicalBack)
+                                            tryAuxRearCamerasOrFallback()
                                         }
                                     }
                                 }
                             )
                             camera.createCaptureSession(sessionCfg)
                         } catch (_: Throwable) {
-                            tryAuxRearCamerasOrFallback(profile, logicalBack)
+                            tryAuxRearCamerasOrFallback()
                         }
                     }
 
@@ -437,7 +605,7 @@ class DualCamera2Controller(
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
-                        tryAuxRearCamerasOrFallback(profile, logicalBack)
+                        tryAuxRearCamerasOrFallback()
                     }
                 }, camHandler)
                 return
@@ -445,31 +613,13 @@ class DualCamera2Controller(
             }
         }
 
-        tryAuxRearCamerasOrFallback(profile, logicalBack)
+        tryAuxRearCamerasOrFallback()
     }
 
-    private fun tryAuxRearCamerasOrFallback(
-        profile: CameraHardwareProfiler.HardwareProfile,
-        logicalBack: CameraLensDescriptor
-    ) {
-        val extras = profile.extraBackCameras.filter { !logicalBack.physicalSubIds.contains(it.cameraId) }
-        val surfaceA = compositor.camASurface ?: return
-        if (extras.isNotEmpty()) {
-            val aux = extras[rearLensPairIndex % extras.size]
-            descriptorA = logicalBack
-            descriptorB = aux
-            val sizeA = chooseOptimalStreamSize(logicalBack.cameraId, VideoQualityPreset.HD_720P_30, true)
-            val sizeB = chooseOptimalStreamSize(aux.cameraId, VideoQualityPreset.HD_720P_30, true)
-            compositor.updateStreamBufferSizes(sizeA.width, sizeA.height, sizeB.width, sizeB.height)
-            openSingleCamera(logicalBack.cameraId, surfaceA, 30, true) {
-                openSecondaryFrontOrAuxCamera(aux.cameraId, sizeA, sizeB, already720p = true)
-            }
-        } else {
-            // HyperOS encapsulates 0.6x/1x/5x inside logical ID 0 -> fall back cleanly to Dual Back+Front or Logical Multi-Zoom
-            onStatusMessage("HyperOS agrupa 0.6x/1x/5x en la cámara lógica 0. Usa 0.6x/1x/2x/5x en vivo + Selfie Dual.")
-            sessionMode = CameraSessionMode.DUAL_BACK_FRONT
-            openRequestedModeInternal(false)
-        }
+    private fun tryAuxRearCamerasOrFallback() {
+        onStatusMessage("HyperOS restringió 2 sub-lentes traseros simultáneos en esta sesión. Volviendo a Dual Trasera + Selfie.")
+        sessionMode = CameraSessionMode.DUAL_BACK_FRONT
+        openRequestedModeInternal(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -498,11 +648,18 @@ class DualCamera2Controller(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
+                    if (isPrimary && cameraDeviceA === camera) {
+                        cameraDeviceA = null
+                        if (sessionMode == CameraSessionMode.DUAL_BACK_FRONT && !fallbackTried720p) {
+                            fallbackTried720p = true
+                            configureSession(sessionMode, VideoQualityPreset.HD_720P_30, force720pFallback = true)
+                        }
+                    }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    onStatusMessage("Error abriendo cámara $cameraId (código $error)")
+                    onStatusMessage("Error cámara $cameraId (código $error)")
                 }
             }, camHandler)
         } catch (t: Throwable) {
@@ -579,11 +736,8 @@ class DualCamera2Controller(
         fps: Int,
         isPrimary: Boolean
     ) {
-        val template = try {
-            camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-        } catch (_: Throwable) {
-            camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-        }
+        // Use TEMPLATE_PREVIEW for responsive PDAF autofocus + 3A on MediaTek MT6991
+        val template = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
         template.addTarget(surface)
         template.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chooseBestFpsRange(camera.id, fps))
 
@@ -604,7 +758,7 @@ class DualCamera2Controller(
         val desc = descriptorA
         try {
             applyCommonParameters(b, desc, zoomRatioA, isPrimary = true)
-            s.setRepeatingRequest(b.build(), null, camHandler)
+            s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
         } catch (_: Throwable) {
         }
     }
@@ -626,19 +780,37 @@ class DualCamera2Controller(
         zoomRatio: Float,
         isPrimary: Boolean
     ) {
-        // 1. Zoom Ratio (0.6x Ultra-Wide -> 1x Main -> 2x Crop -> 5x Leica Telephoto -> 10x+)
+        // Always explicitly set CONTROL_MODE_AUTO so 3A (PDAF + AE + AWB) is active on MediaTek HAL
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
+
+        // 1. Zoom Ratio (0.6x Ultra-Wide -> 1x Main -> 2x -> 5x Tele -> up to 100x on ID 5)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && desc != null) {
             val z = zoomRatio.coerceIn(desc.minZoom, desc.maxZoom)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
         }
 
-        // 2. Stabilization (OIS + EIS UltraSteady / Pure OIS / Off)
+        // 2. AOSP-compliant Stabilization (NEVER turn on BOTH OIS and EIS simultaneously — prevents VCM/AF conflict!)
         when (stabilizationMode) {
-            StabilizationMode.ULTRA_STEADY_OIS_EIS -> {
+            StabilizationMode.PURE_OPTICAL_OIS -> {
                 if (desc?.supportsOis == true) {
                     builder.set(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                         CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+            }
+
+            StabilizationMode.ULTRA_STEADY_OIS_EIS -> {
+                // Per Android Camera2 spec: set LENS_OIS=OFF when VIDEO_STABILIZATION is ON so HAL coordinates both internally
+                if (desc?.supportsOis == true) {
+                    builder.set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
                     )
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -654,20 +826,12 @@ class DualCamera2Controller(
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                         CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                     )
-                }
-            }
-
-            StabilizationMode.PURE_OPTICAL_OIS -> {
-                if (desc?.supportsOis == true) {
+                } else if (desc?.supportsOis == true) {
                     builder.set(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                         CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
                     )
                 }
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                )
             }
 
             StabilizationMode.OFF -> {
@@ -685,13 +849,11 @@ class DualCamera2Controller(
         }
 
         if (!isPrimary) {
-            // Keep secondary selfie/aux camera on reliable continuous auto-exposure & AF
-            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            builder.set(
-                CaptureRequest.CONTROL_AF_MODE,
-                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            )
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+            val bestAfB = pickBestContinuousAfMode(desc)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, bestAfB)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             return
         }
 
@@ -723,16 +885,27 @@ class DualCamera2Controller(
             }
         }
 
-        // 6. Focus: Manual Diopters vs Continuous Video AF
+        // 6. Focus: Manual Diopters vs Continuous Multi-Directional PDAF
         if (manualSettings.isManualFocus && (desc?.minFocusDistance ?: 0f) > 0f) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             val diopters = manualSettings.focusDiopters.coerceIn(0f, desc!!.minFocusDistance)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
         } else if (!manualSettings.aeAfLocked) {
-            builder.set(
-                CaptureRequest.CONTROL_AF_MODE,
+            builder.set(CaptureRequest.CONTROL_AF_MODE, pickBestContinuousAfMode(desc))
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        }
+    }
+
+    private fun pickBestContinuousAfMode(desc: CameraLensDescriptor?): Int {
+        val modes = desc?.afAvailableModes.orEmpty()
+        return when {
+            modes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            modes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO) ->
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            )
+            modes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) ->
+                CameraMetadata.CONTROL_AF_MODE_AUTO
+            else -> CameraMetadata.CONTROL_AF_MODE_OFF
         }
     }
 
@@ -747,11 +920,9 @@ class DualCamera2Controller(
             val available = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
             if (available.isEmpty()) return Size(1920, 1080)
 
-            // Sensor stream sizes are landscape (e.g., 1920x1080 for 1080x1920 portrait)
             val desiredW = maxOf(preset.width, preset.height).let { if (isConcurrent) it.coerceAtMost(1920) else it }
             val desiredH = minOf(preset.width, preset.height).let { if (isConcurrent) it.coerceAtMost(1080) else it }
 
-            // Prefer 16:9 sizes closest to desiredW x desiredH without exceeding ISP budget
             val sixteenNine = available.filter { s ->
                 val ratio = s.width.toFloat() / s.height.coerceAtLeast(1).toFloat()
                 abs(ratio - (16f / 9f)) < 0.08f && s.width <= desiredW + 64

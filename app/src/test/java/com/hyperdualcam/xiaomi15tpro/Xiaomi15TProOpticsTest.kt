@@ -1,6 +1,7 @@
 package com.hyperdualcam.xiaomi15tpro
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -21,9 +22,26 @@ class Xiaomi15TProOpticsTest {
 
     @Test
     fun verifyMasterLensAndStandardPresets() {
+        assertEquals(4, Xiaomi15TProOptics.STANDARD_PRESETS.size)
         assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "15mm" })
         assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "23mm" })
+        assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "46mm" })
         assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "115mm" })
         assertEquals(4, Xiaomi15TProOptics.MASTER_LENS_PRESETS.size)
+    }
+
+    @Test
+    fun verifyV2CleanViewfinderAndRecordingDefaults() {
+        val pro = ManualProSettings()
+        assertFalse(pro.histogramEnabled)
+        assertFalse(pro.gridEnabled)
+        assertFalse(pro.horizonLevelEnabled)
+        assertFalse(pro.audioMeterEnabled)
+        assertFalse(pro.zebrasEnabled)
+        assertFalse(pro.focusPeakingEnabled)
+
+        assertEquals("3 MP4", RecordSaveMode.ALL_THREE_MP4.shortLabel)
+        assertEquals(3, RecordSaveMode.values().size)
+        assertEquals("OIS", StabilizationMode.PURE_OPTICAL_OIS.shortBadge)
     }
 }

@@ -1,21 +1,25 @@
-# LeicaDual 15T Pro v1.0.1 — Edición Especial Xiaomi 15T Pro
+# LeicaDual 15T Pro v2.0.0 — Liquid Glass Cinema Edition (Xiaomi 15T Pro)
 
-### Correcciones en `v1.0.1`
-- **Arranque 100% nativo y estable en HyperOS 2 / HyperOS 3**: Eliminado el proveedor intermedio `ProfileInstallerInitializer` de AndroidX que causaba cierre al abrir bajo optimización R8; migrado a `android.app.Activity` puro con `-dontobfuscate`.
-- **GPU Arm Immortalis-G925 MC12**: Alineación estricta de `#extension GL_OES_EGL_image_external : require` y desconexión segura de `EGLSurface` al pausar o resumir la app.
-- **Diagnóstico integrado**: Pantalla de captura de errores en tiempo de ejecución para facilitar soporte directo desde el teléfono.
+### Correcciones Críticas para Xiaomi 15T Pro (`2506BPN68G` · MediaTek MT6991 · Android 16)
+- **Autoenfoque PDAF Reparado en Cámara Principal (sin borrosidad a 1x)**:
+  - Configurado `TEMPLATE_PREVIEW` con `CONTROL_MODE_AUTO`, `CONTROL_SCENE_MODE_DISABLED` y `CONTROL_AF_MODE_CONTINUOUS_PICTURE` + barrido inicial de convergencia PDAF (`280 ms`) para enfocar al instante sin tener que tocar el zoom.
+  - Eliminado el conflicto AOSP Camera2 entre OIS y EIS simultáneos: ahora `Óptico Puro (OIS)` es el modo por defecto (evita que el EIS luche contra el actuador VCM de enfoque), y `UltraSteady` delega la coordinación OIS+EIS limpiamente al HAL.
+  - **Tap-to-Focus inteligente**: enfoca donde tocas con retícula Leica y retoma automáticamente el enfoque continuo PDAF tras 3.5 s (mantén pulsado para activar bloqueo fijo `AE/AF LOCK`).
+- **Grabación Individual Reparada (`CamA` Trasera y `CamB` Frontal independientes)**:
+  - Resuelto el bug de aliasing de textura `GL_TEXTURE_EXTERNAL_OES` en Android 16 / Arm Immortalis-G925 ANGLE separando dos programas GLSL y dos unidades de textura fijas (`programCamA` → `GL_TEXTURE0`, `programCamB` → `GL_TEXTURE1`) con despacho estricto por cámara (`didUpdateA` / `didUpdateB`).
+  - Negociación concurrente certificada para el par HAL `{0, 1}` mediante `isConcurrentSessionConfigurationSupported` para que el flujo trasero nunca sea desalojado.
+- **Nuevo Modo Triple MP4 Simultáneo (`3 MP4: Todo Junto`)**:
+  - Graba **a la vez** el video compuesto (`Combinado`), la cámara trasera limpia (`TraseraA`) y la cámara frontal/secundaria limpia (`FrontalB`) en `Películas/HyperDualCam`, con audio AAC 48 kHz sincronizado y PTS estrictamente monótono.
+  - Cambia con 1 toque entre **`3 MP4`** (todo junto), **`1 MP4`** (solo combinado) o **`2 MP4`** (solo individuales).
+- **Soporte Multi-Lente ID 5 (`0.6x – 100.0x`) y Par Físico Trasero (`23mm + 114mm 5x`)**:
+  - En modo `Pro Única: Trasera 100x` selecciona automáticamente la cámara lógica `ID 5` del Xiaomi 15T Pro para zoom continuo hasta `100x`.
+  - En `Dual: 2 Lentes Traseros` prioriza los sub-lentes físicos `ID 2 (23mm)` + `ID 4 (114mm 5x)`.
 
-### Funciones Principales
-- **Grabación Dual Simultánea (`Camera2` + `OpenGL ES 2.0`)**:
-  - Modo **Trasera + Frontal (Vlog / Reacción)** y modo **2 Lentes Traseros Simultáneos** (cuando el HAL expone sub-cámaras físicas).
-  - Ventana flotante **PiP arrastrable y redimensionable** (`Borde Curvo`, `Círculo Vlog`, `Marco Leica`) y **Pantalla Dividida 50/50** (Vertical y Horizontal) con intercambio en vivo `A ↔ B` sin cortar el video.
-- **Doble Modo de Guardado MP4**:
-  - **1 MP4 Combinado** listo para compartir.
-  - **2 MP4 Separados (`CamA` + `CamB`)** con audio AAC sincronizado para edición multicámara.
-- **Ópticas Xiaomi 15T Pro & Sistema Master-Lens**:
-  - Saltos directos `0.6x (15mm f/2.2)`, `1x (23mm f/1.62)`, `2x (46mm)`, `5x (115mm f/3.0)`, `10x (230mm)` y lentes clásicos `35mm`, `50mm`, `90mm`, `115mm`.
-- **Estabilización y Perfiles Estilo Leica en Tiempo Real**:
-  - Selector rápido **UltraSteady (OIS + EIS)**, **Óptico Puro (OIS)** y **Trípode (OFF)**.
-  - Perfiles GLSL en vivo: `Leica Vibrant`, `Leica Authentic`, `Leica Monochrome HC`, `Cinema Flat Log` y fotos instantáneas con **Marco Óptico EXIF** durante la grabación.
-- **Controles Manuales Pro & Monitores de Cine**:
-  - ISO (`50–6400`), Obturación (`1/4000s – 1/30s`), WB, EV, Bloqueo `AE/AF`, Enfoque manual con **Focus Peaking**, **Cebras 95%**, **Histograma Luma**, **Nivel Giroscópico** y **Vúmetro de Audio dBFS**.
+### Rediseño Total de Interfaz: **Liquid Glass Cinema**
+- **Visor 100% despejado por defecto**: Menos del 14% de la pantalla ocupada por controles; histograma, rejilla, horizonte y vúmetro ahora vienen desactivados por defecto (activables desde el panel de Ajustes).
+- **Shader Real de Vidrio Líquido a 60 fps (`OpenGL ES 2.0`)**: Desenfoque gaussiano separable sobre el video en vivo + saturación cromática (`1.75x`), refracción óptica de bisel y borde especular blanco en los paneles flotantes — aplicado **exclusivamente a la vista previa** (los videos MP4 y fotos se graban 100% limpios).
+- **Controles refinados sin emojis ni diálogos de sistema**:
+  - Cápsula superior compacta de 4 botones vectoriales (`Modo`, `Layout`, `Color`, `Ajustes`).
+  - Regla óptica expansible Leica (`0.6x · 1x · 2x · 5x | M`) con retén háptico al arrastrar o pellizcar.
+  - Imán de 4 esquinas para arrastrar el PiP y barra contextual al tocar la miniatura (`A↔B`, forma y tamaño).
+  - Hojas inferiores **Liquid Glass** deslizables para Ajustes, Perfiles Leica en vivo con control de intensidad, Galería rápida e Informe Hardware Camera2.
