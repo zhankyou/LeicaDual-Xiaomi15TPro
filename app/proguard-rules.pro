@@ -1,0 +1,1 @@
+-keep class com.hyperdualcam.xiaomi15tpro.** { *; }
