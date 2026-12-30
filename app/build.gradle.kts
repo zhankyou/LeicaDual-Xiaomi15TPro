@@ -21,8 +21,8 @@ android {
         applicationId = "com.hyperdualcam.xiaomi15tpro"
         minSdk = 29
         targetSdk = 35
-        versionCode = 210
-        versionName = "2.1.0"
+        versionCode = 300
+        versionName = "3.0.0"
     }
 
     signingConfigs {

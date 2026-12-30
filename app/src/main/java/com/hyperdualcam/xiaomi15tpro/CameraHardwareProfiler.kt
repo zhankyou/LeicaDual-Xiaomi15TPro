@@ -2,6 +2,8 @@ package com.hyperdualcam.xiaomi15tpro
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -40,7 +42,6 @@ class CameraHardwareProfiler(private val context: Context) {
         } catch (_: Throwable) {
         }
 
-        // Probe auxiliary IDs 2..8 safely across Xiaomi / Samsung / OnePlus / Pixel HALs
         for (auxId in 2..8) {
             val idStr = auxId.toString()
             if (!discoveredIds.contains(idStr)) {
@@ -86,7 +87,6 @@ class CameraHardwareProfiler(private val context: Context) {
         val backLenses = descriptors.filter { it.lensFacing == CameraCharacteristics.LENS_FACING_BACK }
         val frontLenses = descriptors.filter { it.lensFacing == CameraCharacteristics.LENS_FACING_FRONT }
 
-        // Select officially certified HAL concurrent pair (e.g., {0, 1} on Xiaomi 15T Pro, Galaxy, Pixel)
         var concBack: CameraLensDescriptor? = null
         var concFront: CameraLensDescriptor? = null
         for (pair in concurrentPairs) {
@@ -109,7 +109,6 @@ class CameraHardwareProfiler(private val context: Context) {
                 ?: frontLenses.firstOrNull()
         }
 
-        // For Single Pro Back mode, prefer the highest-zoom logical multi-camera (e.g., ID 5 100x on Xiaomi 15T Pro)
         val proUltraBack = backLenses
             .filter { it.isLogicalMultiCamera }
             .maxByOrNull { it.maxZoom }
@@ -196,13 +195,36 @@ class CameraHardwareProfiler(private val context: Context) {
 
             val isLogical = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
             val supportsManual = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+            val hasRawCap = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val rawSizes = if (hasRawCap && map != null) {
+                try { map.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() } catch (_: Throwable) { emptyList() }
+            } else {
+                emptyList()
+            }
+            val maxRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val supportsRaw = hasRawCap && maxRaw != null
+
+            // Check 8K and 4K120 stream capabilities
+            val stSizes = buildList {
+                map?.getOutputSizes(SurfaceTexture::class.java)?.let { addAll(it) }
+                try { map?.getHighResolutionOutputSizes(ImageFormat.PRIVATE)?.let { addAll(it) } } catch (_: Throwable) {}
+            }
+            val supports8k = stSizes.any { maxOf(it.width, it.height) >= 7000 }
+
+            val stdRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+            val hsRanges = try { map?.highSpeedVideoFpsRanges.orEmpty() } catch (_: Throwable) { emptyArray() }
+            val maxStdFps = stdRanges.maxOfOrNull { it.upper } ?: 30
+            val maxHsFps = hsRanges.maxOfOrNull { it.upper } ?: 0
+            val maxFps = maxOf(maxStdFps, maxHsFps)
+            val supports4k120 = maxFps >= 120 && (
+                stSizes.any { maxOf(it.width, it.height) >= 3840 } ||
+                    (try { map?.highSpeedVideoSizes?.any { maxOf(it.width, it.height) >= 3840 } == true } catch (_: Throwable) { false })
+                )
 
             val physIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isLogical) {
-                try {
-                    chars.physicalCameraIds.toList()
-                } catch (_: Throwable) {
-                    emptyList()
-                }
+                try { chars.physicalCameraIds.toList() } catch (_: Throwable) { emptyList() }
             } else {
                 emptyList()
             }
@@ -216,10 +238,8 @@ class CameraHardwareProfiler(private val context: Context) {
             val minZoom = zoomRange?.lower ?: 1.0f
             val maxZoom = zoomRange?.upper ?: maxDigital.coerceAtLeast(1.0f)
 
-            val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList()
-                ?: listOf(4.7f)
-            val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.toList()
-                ?: emptyList()
+            val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList() ?: listOf(4.7f)
+            val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.toList() ?: emptyList()
             val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             val eq35mm = if (physSize != null && physSize.width > 0f && physSize.height > 0f) {
                 val diag = sqrt(physSize.width * physSize.width + physSize.height * physSize.height)
@@ -247,18 +267,10 @@ class CameraHardwareProfiler(private val context: Context) {
             val afModes = (chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)).toList()
 
             val isoRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val isoRange = if (isoRangeObj != null) {
-                isoRangeObj.lower..isoRangeObj.upper
-            } else {
-                50..6400
-            }
+            val isoRange = if (isoRangeObj != null) isoRangeObj.lower..isoRangeObj.upper else 50..6400
 
             val expRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            val expRange = if (expRangeObj != null) {
-                expRangeObj.lower..expRangeObj.upper
-            } else {
-                100_000L..33_333_333L
-            }
+            val expRange = if (expRangeObj != null) expRangeObj.lower..expRangeObj.upper else 100_000L..33_333_333L
 
             val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val aeCompRangeObj = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
@@ -295,6 +307,12 @@ class CameraHardwareProfiler(private val context: Context) {
                 supportsVideoStabilization = supportsEis,
                 supportsPreviewStabilization = supportsPreviewStab,
                 supportsManualSensor = supportsManual,
+                supportsRaw = supportsRaw,
+                maxRawWidth = maxRaw?.width ?: 0,
+                maxRawHeight = maxRaw?.height ?: 0,
+                supports8kVideo = supports8k,
+                supports4k120 = supports4k120,
+                maxFps = maxFps,
                 supportsHlg10 = supportsHlg10,
                 afAvailableModes = afModes,
                 isoRange = isoRange,
@@ -334,8 +352,11 @@ class CameraHardwareProfiler(private val context: Context) {
                 CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
                 else -> "LEGACY"
             }
+            val rawInfo = if (l.supportsRaw) "RAW:${l.maxRawWidth}×${l.maxRawHeight}" else "RAW:No"
+            val vidInfo = "MaxFPS:${l.maxFps} | 8K:${if (l.supports8kVideo) "Sí" else "No"} | 4K120:${if (l.supports4k120) "Sí" else "No"}"
             sb.appendLine("• ${l.summaryLabel}")
-            sb.appendLine("  $lvl | OIS:${if (l.supportsOis) "Sí" else "No"} | EIS:${if (l.supportsVideoStabilization) "Sí" else "No"} | HLG10:${if (l.supportsHlg10) "Sí" else "No"}")
+            sb.appendLine("  $lvl | $rawInfo | OIS:${if (l.supportsOis) "Sí" else "No"} | HLG10:${if (l.supportsHlg10) "Sí" else "No"}")
+            sb.appendLine("  $vidInfo")
             if (l.physicalSubIds.isNotEmpty()) {
                 sb.appendLine("  Sub-lentes físicos: ${l.physicalSubIds.joinToString(", ")}")
             }

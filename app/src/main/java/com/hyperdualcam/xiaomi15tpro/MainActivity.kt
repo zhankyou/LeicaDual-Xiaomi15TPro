@@ -1,7 +1,6 @@
 package com.hyperdualcam.xiaomi15tpro
 
 import android.Manifest
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
@@ -126,6 +125,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     // State
     private var saveMode: RecordSaveMode = RecordSaveMode.ALL_THREE_MP4
+    private var outputFormat: VideoOutputFormat = VideoOutputFormat.MP4_STANDARD
     private var codecChoice: VideoCodecChoice = VideoCodecChoice.HEVC_H265
     private var controlSecondaryZoom: Boolean = false
     private var proPanelVisible: Boolean = false
@@ -199,20 +199,28 @@ class MainActivity : Activity(), SensorEventListener {
             onActiveStateChanged = { _, statusText ->
                 uiHandler.post {
                     if (::monitorOverlay.isInitialized && !isFinishing && !isDestroyed) {
+                        val isMoon = cameraController.sessionMode == CameraSessionMode.SUPER_MOON
+                        monitorOverlay.showSuperMoonReticle = isMoon
+                        monitorOverlay.invalidate()
                         refreshTopAndBottomUi()
                         val minZ = cameraController.getMinZoomA()
                         val maxZ = cameraController.getMaxZoomA()
                         val descA = cameraController.getPrimaryLensDescriptor()
                         val isLeica = cameraController.hardwareProfile?.isXiaomiLeicaFlagship ?: true
                         zoomRulerView.setZoomBounds(minZ, maxZ)
-                        zoomRulerView.setStandardPresets(
-                            Xiaomi15TProOptics.buildAdaptiveStandardPresets(
-                                minZoom = minZ,
-                                maxZoom = maxZ,
-                                baseEq35mm = descA?.equivalent35mm ?: 23,
-                                isXiaomiLeica = isLeica
+                        if (isMoon) {
+                            zoomRulerView.setStandardPresets(Xiaomi15TProOptics.buildSuperMoonPresets(maxZ))
+                            zoomRulerView.setZoomExternal(cameraController.zoomRatioA)
+                        } else {
+                            zoomRulerView.setStandardPresets(
+                                Xiaomi15TProOptics.buildAdaptiveStandardPresets(
+                                    minZoom = minZ,
+                                    maxZoom = maxZ,
+                                    baseEq35mm = descA?.equivalent35mm ?: 23,
+                                    isXiaomiLeica = isLeica
+                                )
                             )
-                        )
+                        }
                         showEphemeralBanner(statusText)
                     }
                 }
@@ -236,10 +244,11 @@ class MainActivity : Activity(), SensorEventListener {
                         shutterButton.setRecordingState(false)
                         refreshFloatingStatusPill()
                         refreshGalleryThumbnail()
+                        val fmt = saved.first().formatBadge
                         val msg = when (saved.size) {
-                            3 -> "Guardados 3 MP4: Combinado + Trasera A + Frontal B"
-                            2 -> "Guardados 2 MP4: Trasera A + Frontal B"
-                            else -> "Guardado: ${saved.first().displayName}"
+                            3 -> "Guardados 3 videos ($fmt): Combinado + Trasera A + Frontal B"
+                            2 -> "Guardados 2 videos ($fmt): Trasera A + Frontal B"
+                            else -> "Guardado ($fmt): ${saved.first().displayName}"
                         }
                         showEphemeralBanner(msg, durationMs = 2800L)
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -524,7 +533,7 @@ class MainActivity : Activity(), SensorEventListener {
                     currentMode = cameraController.sessionMode
                 ) { chosen ->
                     val targetQuality = if (chosen == CameraSessionMode.DUAL_BACK_FRONT || chosen == CameraSessionMode.DUAL_REAR_LENSES) {
-                        if (cameraController.qualityPreset.width > 1440) VideoQualityPreset.FHD_1080P_30 else cameraController.qualityPreset
+                        if (cameraController.qualityPreset.singleCameraOnly) VideoQualityPreset.UHD_4K_30 else cameraController.qualityPreset
                     } else {
                         cameraController.qualityPreset
                     }
@@ -566,7 +575,7 @@ class MainActivity : Activity(), SensorEventListener {
 
         topCapsule.addView(createCapsuleHairlineDivider())
 
-        // 2c. Leica Color Profile Trigger (VIV / AUT / B&W / LOG / STD)
+        // 2c. Filter Bank (Leica + Normal) & Beauty Mode Trigger
         btnTopLeicaContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -574,16 +583,28 @@ class MainActivity : Activity(), SensorEventListener {
             setOnClickListener {
                 hapticTick()
                 closeProPanelIfOpen()
-                sheetController.showLeicaColorStrip(
+                val ms = cameraController.manualSettings
+                sheetController.showFilterAndBeautyStrip(
                     topOffsetPx = topSafePx + dp(58),
                     currentProfile = compositor.colorProfile,
                     currentStrength = compositor.profileStrength,
+                    currentBeautyStrength = ms.beautyStrength,
+                    currentBeautyTarget = ms.beautyTarget,
                     onProfileSelected = { prof ->
                         compositor.colorProfile = prof
                         refreshTopAndBottomUi()
                     },
                     onStrengthChanged = { s ->
                         compositor.profileStrength = s
+                    },
+                    onBeautyChanged = { bStr, bTarget ->
+                        cameraController.updateManualSettings(
+                            cameraController.manualSettings.copy(
+                                beautyStrength = bStr,
+                                beautyTarget = bTarget
+                            )
+                        )
+                        refreshTopAndBottomUi()
                     }
                 )
             }
@@ -760,10 +781,17 @@ class MainActivity : Activity(), SensorEventListener {
             )
             setOnClickListener {
                 hapticTick()
-                val all = RecordSaveMode.values()
-                saveMode = all[(saveMode.ordinal + 1) % all.size]
-                refreshTopAndBottomUi()
-                showEphemeralBanner(saveMode.detail)
+                if (compositor.dualActive) {
+                    val all = RecordSaveMode.values()
+                    saveMode = all[(saveMode.ordinal + 1) % all.size]
+                    refreshTopAndBottomUi()
+                    showEphemeralBanner("${saveMode.detail} (${outputFormat.shortBadge})")
+                } else {
+                    val all = VideoOutputFormat.values()
+                    outputFormat = all[(outputFormat.ordinal + 1) % all.size]
+                    refreshTopAndBottomUi()
+                    showEphemeralBanner("${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}")
+                }
             }
         }
         GlassUiHelpers.attachPressSpring(btnSaveModePill)
@@ -949,7 +977,7 @@ class MainActivity : Activity(), SensorEventListener {
                 v.animate().rotationBy(180f).setDuration(240L).setInterpolator(OvershootInterpolator()).start()
                 when (cameraController.sessionMode) {
                     CameraSessionMode.DUAL_REAR_LENSES -> cameraController.cycleRearLensPair()
-                    CameraSessionMode.SINGLE_PRO_BACK -> {
+                    CameraSessionMode.SINGLE_PRO_BACK, CameraSessionMode.SUPER_MOON -> {
                         cameraController.configureSession(CameraSessionMode.SINGLE_PRO_FRONT, cameraController.qualityPreset)
                     }
                     CameraSessionMode.SINGLE_PRO_FRONT -> {
@@ -1435,8 +1463,9 @@ class MainActivity : Activity(), SensorEventListener {
                     }
 
                     if (draggingPip && event.pointerCount == 1) {
-                        compositor.pipNormX = nx.coerceIn(0.16f, 0.84f)
-                        compositor.pipNormY = ny.coerceIn(0.16f, 0.70f)
+                        // 100% free placement anywhere inside the screen (UI controls live above TextureView and stay unaffected!)
+                        compositor.pipNormX = nx.coerceIn(0.08f, 0.92f)
+                        compositor.pipNormY = ny.coerceIn(0.06f, 0.94f)
                         hidePipContextPill()
                     } else if (!draggingPip && event.pointerCount == 1 && !scaleDetector.isInProgress) {
                         // Immediate vertical drag after focusing adjusts EV exposure smoothly!
@@ -1472,9 +1501,8 @@ class MainActivity : Activity(), SensorEventListener {
                                 showPipContextPillNearPip()
                             }
                             lastPipTapTime = now
-                        } else {
-                            snapPipToNearestMagneticCorner()
                         }
+                        // Leave PiP exactly where user placed it anywhere on screen (no forced corner snap-back!)
                     } else if (!draggingEvSun && !longPressTriggered && totalMove < dp(12) && !scaleDetector.isInProgress) {
                         hapticTick()
                         monitorOverlay.showFocusReticle(
@@ -1492,33 +1520,6 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             }
             true
-        }
-    }
-
-    private fun snapPipToNearestMagneticCorner() {
-        val anchors = arrayOf(
-            0.21f to 0.25f,
-            0.79f to 0.25f,
-            0.21f to 0.58f,
-            0.79f to 0.58f
-        )
-        val curX = compositor.pipNormX
-        val curY = compositor.pipNormY
-        val target = anchors.minByOrNull { (ax, ay) ->
-            val dx = ax - curX
-            val dy = ay - curY
-            dx * dx + dy * dy
-        } ?: (0.79f to 0.25f)
-
-        ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 250L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { anim ->
-                val f = anim.animatedValue as Float
-                compositor.pipNormX = curX + (target.first - curX) * f
-                compositor.pipNormY = curY + (target.second - curY) * f
-            }
-            start()
         }
     }
 
@@ -1586,6 +1587,7 @@ class MainActivity : Activity(), SensorEventListener {
                 dualActive = compositor.dualActive,
                 quality = cameraController.qualityPreset,
                 codecChoice = codecChoice,
+                outputFormat = outputFormat,
                 bitrateMbps = cameraController.manualSettings.bitrateMbps,
                 orientationHintDegrees = (deviceOrientationDegrees - 90 + 360) % 360,
                 filePrefix = cameraController.hardwareProfile?.filePrefix ?: "15TPro"
@@ -1616,24 +1618,67 @@ class MainActivity : Activity(), SensorEventListener {
         } else {
             "AUTO AE  ·  EV ${"%+.1f".format(ms.evCompensationSteps)}"
         }
+        val modeTag = when {
+            cameraController.sessionMode == CameraSessionMode.SUPER_MOON -> "MOON"
+            compositor.dualActive -> "DUAL"
+            else -> "PRO"
+        }
         val meta = DualGlCompositor.SnapshotMetadata(
             applyLeicaFrame = ms.leicaWatermarkEnabled,
-            lensLabel = "${mm}mm  $ap  ${if (compositor.dualActive) "DUAL" else "PRO"}",
+            lensLabel = "${mm}mm  $ap  $modeTag",
             exposureLabel = expStr,
             brandTitle = profile?.watermarkTitle ?: "XIAOMI 15T PRO",
             badgeText = profile?.watermarkBadge ?: "15T"
         )
+        val filePrefix = profile?.filePrefix ?: "15TPro"
         compositor.requestSnapshot(meta) { bmp ->
             if (bmp != null) {
-                val item = videoRecorder.saveSnapshotBitmap(bmp, profile?.filePrefix ?: "15TPro")
+                val item = videoRecorder.saveSnapshotBitmap(bmp, filePrefix)
                 uiHandler.post {
                     if (item != null) {
                         recentSavedItems.add(0, item)
                         refreshGalleryThumbnail()
-                        showEphemeralBanner("Foto guardada")
+                        if (!ms.rawDngEnabled) {
+                            showEphemeralBanner("Foto JPG guardada")
+                        }
                     }
                 }
             }
+        }
+
+        // Parallel real hardware 12/14-bit RAW DNG capture when enabled!
+        if (ms.rawDngEnabled) {
+            cameraController.captureRawDng(
+                onCaptured = { chars, result, rawImg ->
+                    thread(isDaemon = true) {
+                        val rawItem = videoRecorder.saveRawDngImage(
+                            characteristics = chars,
+                            captureResult = result,
+                            rawImage = rawImg,
+                            deviceOrientationDegrees = deviceOrientationDegrees,
+                            filePrefix = filePrefix
+                        )
+                        uiHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                if (rawItem != null) {
+                                    recentSavedItems.add(0, rawItem)
+                                    refreshGalleryThumbnail()
+                                    showEphemeralBanner("Foto JPG + RAW (.dng) guardadas", 2400L)
+                                } else {
+                                    showEphemeralBanner("Foto JPG guardada (error al escribir DNG)")
+                                }
+                            }
+                        }
+                    }
+                },
+                onUnavailable = { reason ->
+                    uiHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            showEphemeralBanner(reason, 2600L)
+                        }
+                    }
+                }
+            )
         }
     }
 
@@ -1646,7 +1691,7 @@ class MainActivity : Activity(), SensorEventListener {
         val topClear = topSafePx + dp(58)
         val dockClear = computeDockClearancePx()
         thread(isDaemon = true) {
-            val fresh = videoRecorder.queryRecentAppMedia(20)
+            val fresh = videoRecorder.queryRecentAppMedia(24)
             uiHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 if (fresh.isNotEmpty()) {
@@ -1660,7 +1705,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun loadPersistedGalleryAsync() {
         thread(isDaemon = true) {
-            val fresh = videoRecorder.queryRecentAppMedia(20)
+            val fresh = videoRecorder.queryRecentAppMedia(24)
             if (fresh.isNotEmpty()) {
                 uiHandler.post {
                     if (!isFinishing && !isDestroyed) {
@@ -1681,7 +1726,7 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
         recentSavedItems.clear()
-        recentSavedItems.addAll(byUri.values.sortedByDescending { it.dateAddedSec }.take(24))
+        recentSavedItems.addAll(byUri.values.sortedByDescending { it.dateAddedSec }.take(28))
     }
 
     private fun openSettingsSheet() {
@@ -1694,10 +1739,23 @@ class MainActivity : Activity(), SensorEventListener {
                     saveMode = it
                     refreshTopAndBottomUi()
                 },
-                getQuality = { cameraController.qualityPreset },
-                setQuality = {
-                    cameraController.configureSession(cameraController.sessionMode, it)
+                getOutputFormat = { outputFormat },
+                setOutputFormat = { fmt ->
+                    outputFormat = fmt
                     refreshTopAndBottomUi()
+                    showEphemeralBanner("${fmt.label} · ${cameraController.qualityPreset.shortBadge}")
+                },
+                getQuality = { cameraController.qualityPreset },
+                setQuality = { q ->
+                    val mode = cameraController.sessionMode
+                    val isDual = mode == CameraSessionMode.DUAL_BACK_FRONT || mode == CameraSessionMode.DUAL_REAR_LENSES
+                    cameraController.configureSession(mode, q)
+                    refreshTopAndBottomUi()
+                    if (isDual && q.singleCameraOnly) {
+                        showEphemeralBanner("${q.shortBadge} en ${outputFormat.shortBadge} (cambia a Pro Única para máximo FPS/8K)", 2600L)
+                    } else {
+                        showEphemeralBanner("${q.shortBadge} · ${outputFormat.shortBadge}")
+                    }
                 },
                 getCodec = { codecChoice },
                 setCodec = {
@@ -1742,7 +1800,7 @@ class MainActivity : Activity(), SensorEventListener {
                 getHwReport = {
                     val profile = cameraController.hardwareProfile ?: profiler.inspectHardware()
                     val base = profiler.formatDiagnosticReport(profile)
-                    "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
+                    "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Formato activo: ${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
                 }
             )
         )
@@ -1768,6 +1826,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun refreshTopAndBottomUi() {
         val mode = cameraController.sessionMode
         val isDualMode = mode == CameraSessionMode.DUAL_BACK_FRONT || mode == CameraSessionMode.DUAL_REAR_LENSES
+        val ms = cameraController.manualSettings
 
         btnTopMode.text = mode.shortLabel
         btnTopLayoutContainer.visibility = if (isDualMode) View.VISIBLE else View.GONE
@@ -1780,24 +1839,32 @@ class MainActivity : Activity(), SensorEventListener {
         }
         iconTopLayout.invalidate()
 
-        labelTopLeica.text = compositor.colorProfile.shortBadge
+        val beautySuffix = if (ms.beautyStrength > 0.01f) "·B" else ""
+        labelTopLeica.text = "${compositor.colorProfile.shortBadge}$beautySuffix"
         (dotTopLeica.background as? GradientDrawable)?.setColor(compositor.colorProfile.dotColor)
 
-        val ms = cameraController.manualSettings
-        val anyMonitorOrTorch = ms.torchEnabled || compositor.zebrasEnabled || compositor.focusPeakingEnabled ||
-            monitorOverlay.showHistogram || monitorOverlay.showHorizon
+        val anyMonitorOrTorch = ms.torchEnabled || ms.rawDngEnabled || compositor.zebrasEnabled ||
+            compositor.focusPeakingEnabled || monitorOverlay.showHistogram || monitorOverlay.showHorizon
         iconTopSettings.showAccentDot = anyMonitorOrTorch
         iconTopSettings.invalidate()
 
-        // Micro-context row
-        btnSaveModePill.visibility = if (isDualMode) View.VISIBLE else View.GONE
-        labelSaveMode.text = when (saveMode) {
-            RecordSaveMode.ALL_THREE_MP4 -> "3 MP4 · J+A+B"
-            RecordSaveMode.COMBINED_SINGLE_MP4 -> "1 MP4 · Junto"
-            RecordSaveMode.SEPARATE_DUAL_MP4 -> "2 MP4 · A+B"
+        btnSnapPhotoIcon.showAccentDot = ms.rawDngEnabled
+        btnSnapPhotoIcon.invalidate()
+
+        // Micro-context row: always visible showing Save Mode + Format + Resolution cleanly
+        btnSaveModePill.visibility = View.VISIBLE
+        labelSaveMode.text = if (isDualMode) {
+            "${saveMode.shortLabel} · ${outputFormat.shortBadge} · ${cameraController.qualityPreset.shortBadge}"
+        } else {
+            val rawTxt = if (ms.rawDngEnabled) " · RAW" else ""
+            "${cameraController.qualityPreset.shortBadge} · ${outputFormat.shortBadge}$rawTxt"
         }
         (dotSaveMode.background as? GradientDrawable)?.setColor(
-            if (saveMode == RecordSaveMode.ALL_THREE_MP4) GlassTokens.OPTICAL_GOLD else GlassTokens.TEXT_PRIMARY
+            when (outputFormat) {
+                VideoOutputFormat.MP4_CINEMA_MASTER -> GlassTokens.LEICA_RED
+                VideoOutputFormat.WEBM_VP9_OPUS -> GlassTokens.EMERALD_READY
+                VideoOutputFormat.MP4_STANDARD -> GlassTokens.OPTICAL_GOLD
+            }
         )
 
         val activeZoom = if (controlSecondaryZoom) cameraController.zoomRatioB else cameraController.zoomRatioA
@@ -1820,7 +1887,6 @@ class MainActivity : Activity(), SensorEventListener {
             if (controlSecondaryZoom) GlassTokens.OPTICAL_GOLD else GlassTokens.ACTIVE_PILL_LIGHT
         )
 
-        // PRO toggle button highlight
         val hasManualPro = ms.isManualExposure || ms.isManualFocus || ms.wbPreset != WhiteBalancePreset.AUTO || abs(ms.evCompensationSteps) >= 0.05f
         btnProToggle.setTextColor(if (proPanelVisible || hasManualPro) GlassTokens.OPTICAL_GOLD else GlassTokens.TEXT_PRIMARY)
         btnProToggle.background = GradientDrawable().apply {
@@ -1857,7 +1923,11 @@ class MainActivity : Activity(), SensorEventListener {
                 val sec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).toInt()
                 val m = sec / 60
                 val s = sec % 60
-                val outTag = if (compositor.dualActive) saveMode.shortLabel else cameraController.qualityPreset.shortBadge
+                val outTag = if (compositor.dualActive) {
+                    "${saveMode.shortLabel} · ${cameraController.qualityPreset.shortBadge} · ${outputFormat.shortBadge}"
+                } else {
+                    "${cameraController.qualityPreset.shortBadge} · ${outputFormat.shortBadge}"
+                }
                 floatingStatusPill.visibility = View.VISIBLE
                 floatingStatusPill.background = LiquidGlassDrawable(
                     cornerRadiusPx = dp(12).toFloat(),

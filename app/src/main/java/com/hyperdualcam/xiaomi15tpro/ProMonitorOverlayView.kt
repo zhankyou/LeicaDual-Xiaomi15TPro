@@ -28,6 +28,7 @@ class ProMonitorOverlayView(context: Context) : View(context) {
     var showHistogram: Boolean = false
     var showAudioMeter: Boolean = false
     var showPipSnapGuides: Boolean = false
+    var showSuperMoonReticle: Boolean = false
 
     var topSafeInsetPx: Float = 120f
     var horizonRollDeg: Float = 0f
@@ -225,22 +226,27 @@ class ProMonitorOverlayView(context: Context) : View(context) {
             }
         }
 
-        // 4. Subtle 4-corner magnetic anchor guides ONLY while dragging PiP
+        // 4. Super Moon precision optical targeting reticle (only in Super Moon mode)
+        if (showSuperMoonReticle) {
+            val cx = w * 0.5f
+            val cy = h * 0.44f
+            val moonR = 54f * density
+            guidePaint.color = Color.argb(140, 245, 196, 81)
+            canvas.drawCircle(cx, cy, moonR, guidePaint)
+            val tick = 10f * density
+            canvas.drawLine(cx - moonR - tick, cy, cx - moonR + tick * 0.5f, cy, guidePaint)
+            canvas.drawLine(cx + moonR - tick * 0.5f, cy, cx + moonR + tick, cy, guidePaint)
+            canvas.drawLine(cx, cy - moonR - tick, cx, cy - moonR + tick * 0.5f, guidePaint)
+            canvas.drawLine(cx, cy + moonR - tick * 0.5f, cx, cy + moonR + tick, guidePaint)
+            labelPaint.color = GlassTokens.OPTICAL_GOLD
+            canvas.drawText("SÚPER LUNA · ∞ · OIS", cx, cy + moonR + 18f * density, labelPaint)
+            guidePaint.color = Color.argb(85, 255, 255, 255)
+        }
+
+        // 5. Subtle free-placement center crosshair ONLY while dragging PiP freely anywhere on screen
         if (showPipSnapGuides) {
-            val anchors = arrayOf(
-                0.21f to 0.25f,
-                0.79f to 0.25f,
-                0.21f to 0.58f,
-                0.79f to 0.58f
-            )
-            val boxW = w * 0.14f
-            val boxH = boxW * 1.35f
-            for ((ax, ay) in anchors) {
-                val cx = ax * w
-                val cy = ay * h
-                tmpRect.set(cx - boxW, cy - boxH, cx + boxW, cy + boxH)
-                canvas.drawRoundRect(tmpRect, 14f * density, 14f * density, guidePaint)
-            }
+            canvas.drawLine(w * 0.5f, topSafeInsetPx + 60f * density, w * 0.5f, h - 180f * density, guidePaint)
+            canvas.drawLine(24f * density, h * 0.5f, w - 24f * density, h * 0.5f, guidePaint)
         }
 
         // 5. Precision Leica Tap-to-Focus Reticle + Vertical EV Sun Bar

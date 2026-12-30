@@ -19,43 +19,50 @@ class Xiaomi15TProOpticsTest {
         assertEquals("f/3.0", Xiaomi15TProOptics.estimateApertureLabel(5.0f, isFront = false))
         assertEquals("f/2.2", Xiaomi15TProOptics.estimateApertureLabel(1.0f, isFront = true))
 
-        // Universal non-Xiaomi real aperture formatting
         assertEquals("f/1.8", Xiaomi15TProOptics.estimateApertureLabel(1.0f, isFront = false, realAperture = 1.8f, isXiaomi15TPro = false))
         assertEquals("f/1.68", Xiaomi15TProOptics.estimateApertureLabel(1.0f, isFront = false, realAperture = 1.68f, isXiaomi15TPro = false))
     }
 
     @Test
-    fun verifyMasterLensAndAdaptivePresets() {
+    fun verifyMasterLensSuperMoonAndAdaptivePresets() {
         assertEquals(4, Xiaomi15TProOptics.STANDARD_PRESETS.size)
-        assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "15mm" })
-        assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "23mm" })
-        assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "46mm" })
-        assertTrue(Xiaomi15TProOptics.STANDARD_PRESETS.any { it.focalMm == "115mm" })
         assertEquals(4, Xiaomi15TProOptics.MASTER_LENS_PRESETS.size)
+        assertEquals(4, Xiaomi15TProOptics.SUPER_MOON_PRESETS.size)
+        assertEquals("100x", Xiaomi15TProOptics.SUPER_MOON_PRESETS.last().displayZoom)
 
-        // Xiaomi Leica 0.6x-100x returns native Leica presets
         val xiaomiPresets = Xiaomi15TProOptics.buildAdaptiveStandardPresets(0.6f, 100f, 23, isXiaomiLeica = true)
         assertEquals(Xiaomi15TProOptics.STANDARD_PRESETS, xiaomiPresets)
 
-        // Generic Android phone without ultrawide adapts cleanly to 4 valid presets within [1.0, 5.0]
         val genericPresets = Xiaomi15TProOptics.buildAdaptiveStandardPresets(1.0f, 5.0f, 24, isXiaomiLeica = false)
         assertEquals(4, genericPresets.size)
         assertTrue(genericPresets.all { it.zoomRatio in 1.0f..5.0f })
-        assertEquals("1x", genericPresets.first().displayZoom)
+
+        val moon10x = Xiaomi15TProOptics.buildSuperMoonPresets(10f)
+        assertEquals(4, moon10x.size)
+        assertEquals(10f, moon10x.last().zoomRatio, 0.01f)
     }
 
     @Test
-    fun verifyV2CleanViewfinderAndRecordingDefaults() {
+    fun verifyV3FormatsResolutionsFiltersAndDefaults() {
         val pro = ManualProSettings()
         assertFalse(pro.histogramEnabled)
         assertFalse(pro.gridEnabled)
-        assertFalse(pro.horizonLevelEnabled)
-        assertFalse(pro.audioMeterEnabled)
-        assertFalse(pro.zebrasEnabled)
-        assertFalse(pro.focusPeakingEnabled)
+        assertFalse(pro.rawDngEnabled)
+        assertEquals(0f, pro.beautyStrength, 0.001f)
 
-        assertEquals("3 MP4", RecordSaveMode.ALL_THREE_MP4.shortLabel)
-        assertEquals(3, RecordSaveMode.values().size)
-        assertEquals("OIS", StabilizationMode.PURE_OPTICAL_OIS.shortBadge)
+        // All 7 requested resolutions/FPS
+        assertEquals(7, VideoQualityPreset.values().size)
+        assertEquals(30, VideoQualityPreset.HD_720P_30.fps)
+        assertEquals(60, VideoQualityPreset.FHD_1080P_60.fps)
+        assertEquals(120, VideoQualityPreset.UHD_4K_120.fps)
+        assertEquals(7680, VideoQualityPreset.UHD_8K_30.height)
+
+        // All 3 video output formats
+        assertEquals(3, VideoOutputFormat.values().size)
+        assertEquals("webm", VideoOutputFormat.WEBM_VP9_OPUS.extension)
+
+        // Both Leica (5) and Normal (6) filter banks
+        assertEquals(5, LeicaColorProfile.values().count { it.isLeicaBank })
+        assertEquals(6, LeicaColorProfile.values().count { !it.isLeicaBank })
     }
 }

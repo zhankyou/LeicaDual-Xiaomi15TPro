@@ -54,7 +54,20 @@ class MediaPreviewActivity : Activity() {
         val isVideo = intent.getBooleanExtra(EXTRA_IS_VIDEO, true)
         val title = intent.getStringExtra(EXTRA_TITLE) ?: "Captura"
         val role = intent.getStringExtra(EXTRA_ROLE) ?: ""
-        val mime = if (isVideo) "video/mp4" else "image/jpeg"
+        val isWebm = title.endsWith(".webm", ignoreCase = true)
+        val isRawDng = title.endsWith(".dng", ignoreCase = true)
+        val mime = when {
+            isVideo && isWebm -> "video/webm"
+            isVideo -> "video/mp4"
+            isRawDng -> "image/x-adobe-dng"
+            else -> "image/jpeg"
+        }
+        val fmtTag = when {
+            isVideo && isWebm -> "WEBM VP9"
+            isVideo -> "MP4"
+            isRawDng -> "RAW DNG"
+            else -> "JPEG"
+        }
 
         val density = resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).roundToInt()
@@ -64,7 +77,7 @@ class MediaPreviewActivity : Activity() {
         }
 
         val metaBadge = TextView(this).apply {
-            text = if (isVideo) "Cargando video..." else "Foto JPEG"
+            text = if (isVideo) "Cargando video ($fmtTag)..." else "Foto $fmtTag"
             textSize = 10.5f
             setTextColor(GlassTokens.TEXT_SECONDARY)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -102,16 +115,18 @@ class MediaPreviewActivity : Activity() {
 
             // Inspect real duration & resolution asynchronously
             thread(isDaemon = true) {
-                var info = "Video MP4 · Películas/HyperDualCam"
+                var info = "Video $fmtTag · Películas/HyperDualCam"
                 val mmr = MediaMetadataRetriever()
                 try {
                     mmr.setDataSource(this, mediaUri)
                     val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                     val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                     val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val fpsMeta = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     val secs = durMs / 1000L
                     val durTxt = "%02d:%02d".format(secs / 60, secs % 60)
-                    info = if (w > 0 && h > 0) "${w}×${h}  ·  $durTxt  ·  MP4" else "Duración $durTxt  ·  MP4"
+                    val fpsTxt = fpsMeta?.toFloatOrNull()?.let { " · ${it.roundToInt()}fps" } ?: ""
+                    info = if (w > 0 && h > 0) "${w}×${h}$fpsTxt  ·  $durTxt  ·  $fmtTag" else "Duración $durTxt  ·  $fmtTag"
                 } catch (_: Throwable) {
                 } finally {
                     try { mmr.release() } catch (_: Throwable) {}
@@ -144,13 +159,13 @@ class MediaPreviewActivity : Activity() {
                     runOnUiThread {
                         if (bmp != null) {
                             imgView.setImageBitmap(bmp)
-                            metaBadge.text = "${bounds.outWidth}×${bounds.outHeight}  ·  JPEG"
+                            metaBadge.text = "${bounds.outWidth}×${bounds.outHeight}  ·  $fmtTag"
                         } else {
-                            metaBadge.text = "No se pudo decodificar la imagen"
+                            metaBadge.text = if (isRawDng) "Archivo RAW DNG listo para Lightroom / Snapseed" else "No se pudo decodificar la imagen"
                         }
                     }
                 } catch (_: Throwable) {
-                    runOnUiThread { metaBadge.text = "Error cargando imagen" }
+                    runOnUiThread { metaBadge.text = if (isRawDng) "Archivo RAW DNG guardado en DCIM/HyperDualCam" else "Error cargando imagen" }
                 }
             }
         }

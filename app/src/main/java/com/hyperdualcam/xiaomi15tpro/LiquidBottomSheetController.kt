@@ -4,9 +4,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.LruCache
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -15,11 +22,13 @@ import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 enum class ActiveOverlaySheet {
@@ -32,8 +41,9 @@ enum class ActiveOverlaySheet {
 
 /**
  * Pure Android View Liquid Glass Sheet & Popover Manager (Zero AlertDialogs, Zero AndroidX).
- * Reports live screen coordinates to DualGlCompositor Slot 3 so real-time GPU backdrop blur
- * tracks every sheet and popover smoothly.
+ * - Reports live screen coordinates to DualGlCompositor Slot 3 for real-time GPU backdrop blur.
+ * - Elevated cleanly ABOVE the bottom dock so the shutter bar and zoom ruler are never overlapped.
+ * - Includes visual thumbnail previews with LRU cache for Quick Gallery and 3-tab Leica/Normal/Beauty strip.
  */
 class LiquidBottomSheetController(
     private val context: Context,
@@ -47,6 +57,10 @@ class LiquidBottomSheetController(
 
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density).roundToInt()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Fast in-memory LRU cache for Quick Gallery visual thumbnails
+    private val thumbCache = object : LruCache<String, Bitmap>(28) {}
 
     private val scrimView: FrameLayout = FrameLayout(context).apply {
         visibility = View.GONE
@@ -152,7 +166,7 @@ class LiquidBottomSheetController(
     }
 
     // -------------------------------------------------------------------------
-    // 1. Camera Mode Popover (anchored cleanly below top Liquid Glass capsule)
+    // 1. Camera Mode Popover (includes Dual B+F, Dual 2xR, Pro, Front, Super Moon)
     // -------------------------------------------------------------------------
     fun showModePopover(
         topOffsetPx: Int,
@@ -173,7 +187,7 @@ class LiquidBottomSheetController(
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setPadding(dp(12), dp(9), dp(12), dp(9))
                 background = GradientDrawable().apply {
                     cornerRadius = dp(14).toFloat()
                     setColor(if (selected) GlassTokens.GOLD_GLASS_FILL else Color.TRANSPARENT)
@@ -189,13 +203,13 @@ class LiquidBottomSheetController(
             val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
             textCol.addView(TextView(context).apply {
                 text = mode.label
-                textSize = 13f
+                textSize = 12.5f
                 setTextColor(if (selected) GlassTokens.OPTICAL_GOLD else GlassTokens.TEXT_PRIMARY)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             })
             textCol.addView(TextView(context).apply {
                 text = mode.subtitle
-                textSize = 10.5f
+                textSize = 10f
                 setTextColor(GlassTokens.TEXT_SECONDARY)
             })
 
@@ -212,21 +226,24 @@ class LiquidBottomSheetController(
             ).apply { bottomMargin = dp(4) })
         }
 
-        val lp = FrameLayout.LayoutParams(dp(282), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+        val lp = FrameLayout.LayoutParams(dp(296), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = topOffsetPx
         }
         presentCard(ActiveOverlaySheet.MODE_POPOVER, col, lp, cornerRadiusDp = 22, dimBackdrop = false, slideFromBottom = false)
     }
 
     // -------------------------------------------------------------------------
-    // 2. Live Leica Color Strip (translucent, NO screen dimming so user sees LUT live)
+    // 2. Live Translucent 3-Tab Filter & Beauty Strip (LEICA · NORMAL · BELLEZA)
     // -------------------------------------------------------------------------
-    fun showLeicaColorStrip(
+    fun showFilterAndBeautyStrip(
         topOffsetPx: Int,
         currentProfile: LeicaColorProfile,
         currentStrength: Float,
+        currentBeautyStrength: Float,
+        currentBeautyTarget: BeautyTarget,
         onProfileSelected: (LeicaColorProfile) -> Unit,
-        onStrengthChanged: (Float) -> Unit
+        onStrengthChanged: (Float) -> Unit,
+        onBeautyChanged: (Float, BeautyTarget) -> Unit
     ) {
         if (activeSheet == ActiveOverlaySheet.LEICA_LUT_STRIP) {
             dismiss()
@@ -237,90 +254,267 @@ class LiquidBottomSheetController(
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
 
-        val scroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
-        val chipRow = LinearLayout(context).apply {
+        // 0 = Leica Bank, 1 = Normal/Cinema Bank, 2 = Beauty Mode
+        var activeTab = if (currentProfile.isLeicaBank) 0 else 1
+        var selProfile = currentProfile
+        var curStr = currentStrength
+        var curBeauty = currentBeautyStrength
+        var curTarget = currentBeautyTarget
+
+        // Top 3-tab selector bar
+        val tabBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(0x22FFFFFF)
+            }
         }
+        val tabLabels = listOf("Filtros Leica", "Filtros Normales", "Modo Belleza")
+        val tabButtons = mutableListOf<TextView>()
 
-        val subtitleView = TextView(context).apply {
-            text = currentProfile.subtitle
-            textSize = 10.5f
-            setTextColor(GlassTokens.TEXT_SECONDARY)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, dp(4))
-        }
+        val contentArea = FrameLayout(context)
 
-        var selectedProfile = currentProfile
-        val chipViews = mutableListOf<Pair<LeicaColorProfile, TextView>>()
-
-        fun updateChipHighlights() {
-            for ((p, tv) in chipViews) {
-                val sel = p == selectedProfile
-                tv.setTextColor(if (sel) GlassTokens.ACTIVE_PILL_TEXT_DARK else GlassTokens.TEXT_PRIMARY)
+        fun renderTabContent() {
+            contentArea.removeAllViews()
+            tabButtons.forEachIndexed { idx, tv ->
+                val isSel = idx == activeTab
+                tv.setTextColor(if (isSel) GlassTokens.ACTIVE_PILL_TEXT_DARK else GlassTokens.TEXT_PRIMARY)
                 tv.background = GradientDrawable().apply {
-                    cornerRadius = dp(16).toFloat()
-                    if (sel) {
-                        setColor(GlassTokens.ACTIVE_PILL_LIGHT)
-                    } else {
-                        setColor(GlassTokens.SUBTLE_PILL_FILL)
-                        setStroke(dp(1), GlassTokens.SUBTLE_PILL_STROKE)
+                    cornerRadius = dp(11).toFloat()
+                    setColor(if (isSel) GlassTokens.ACTIVE_PILL_LIGHT else Color.TRANSPARENT)
+                }
+            }
+
+            if (activeTab == 2) {
+                // Beauty Mode Panel
+                val beautyCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(8), 0, 0)
+                }
+
+                val presetRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val presets = listOf(0f to "OFF", 0.35f to "Suave", 0.65f to "Natural", 0.90f to "Studio")
+                val presetViews = mutableListOf<Pair<Float, TextView>>()
+                val sliderLabel = TextView(context).apply {
+                    text = "PIEL ${(curBeauty * 100f).roundToInt()}%"
+                    textSize = 10.5f
+                    setTextColor(GlassTokens.OPTICAL_GOLD)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                }
+                val beautySeek = SeekBar(context).apply {
+                    max = 100
+                    progress = (curBeauty * 100f).roundToInt().coerceIn(0, 100)
+                }
+
+                fun refreshBeautyPills() {
+                    for ((v, tv) in presetViews) {
+                        val match = kotlin.math.abs(curBeauty - v) < 0.08f
+                        tv.setTextColor(if (match) GlassTokens.OPTICAL_GOLD else GlassTokens.TEXT_PRIMARY)
+                        tv.background = GradientDrawable().apply {
+                            cornerRadius = dp(12).toFloat()
+                            setColor(if (match) GlassTokens.GOLD_GLASS_FILL else GlassTokens.SUBTLE_PILL_FILL)
+                            setStroke(dp(1), if (match) GlassTokens.GOLD_RIM_STROKE else GlassTokens.SUBTLE_PILL_STROKE)
+                        }
+                    }
+                    sliderLabel.text = "PIEL ${(curBeauty * 100f).roundToInt()}%"
+                }
+
+                presets.forEach { (valF, name) ->
+                    val tv = TextView(context).apply {
+                        text = name
+                        gravity = Gravity.CENTER
+                        textSize = 11f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                        setPadding(dp(8), dp(7), dp(8), dp(7))
+                        setOnClickListener {
+                            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            curBeauty = valF
+                            beautySeek.progress = (valF * 100f).roundToInt()
+                            onBeautyChanged(curBeauty, curTarget)
+                            refreshBeautyPills()
+                        }
+                    }
+                    presetViews.add(valF to tv)
+                    presetRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+                }
+                refreshBeautyPills()
+                beautyCol.addView(presetRow)
+
+                beautySeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        curBeauty = p / 100f
+                        onBeautyChanged(curBeauty, curTarget)
+                        refreshBeautyPills()
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) {}
+                })
+
+                val seekRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(8), 0, dp(6))
+                }
+                seekRow.addView(sliderLabel, LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT))
+                seekRow.addView(beautySeek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                beautyCol.addView(seekRow)
+
+                // Target selector: Front Only vs All Cameras
+                val targetRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val targetBtns = mutableListOf<Pair<BeautyTarget, TextView>>()
+                fun refreshTargets() {
+                    for ((t, tv) in targetBtns) {
+                        val sel = t == curTarget
+                        tv.setTextColor(if (sel) GlassTokens.ACTIVE_PILL_TEXT_DARK else GlassTokens.TEXT_PRIMARY)
+                        tv.background = GradientDrawable().apply {
+                            cornerRadius = dp(10).toFloat()
+                            setColor(if (sel) GlassTokens.ACTIVE_PILL_LIGHT else GlassTokens.SUBTLE_PILL_FILL)
+                        }
                     }
                 }
+                BeautyTarget.values().forEach { tgt ->
+                    val tv = TextView(context).apply {
+                        text = tgt.label
+                        gravity = Gravity.CENTER
+                        textSize = 10.5f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                        setOnClickListener {
+                            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            curTarget = tgt
+                            onBeautyChanged(curBeauty, curTarget)
+                            refreshTargets()
+                        }
+                    }
+                    targetBtns.add(tgt to tv)
+                    targetRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+                }
+                refreshTargets()
+                beautyCol.addView(targetRow)
+
+                contentArea.addView(beautyCol)
+            } else {
+                // Leica (0) or Normal/Cinema (1) Filter Bank
+                val filterCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(8), 0, 0)
+                }
+                val bankList = LeicaColorProfile.values().filter { it.isLeicaBank == (activeTab == 0) }
+                val scroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+                val chipRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val subtitleView = TextView(context).apply {
+                    text = selProfile.subtitle
+                    textSize = 10.5f
+                    setTextColor(GlassTokens.TEXT_SECONDARY)
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(6), 0, dp(4))
+                }
+                val chipViews = mutableListOf<Pair<LeicaColorProfile, TextView>>()
+                fun refreshChips() {
+                    for ((p, tv) in chipViews) {
+                        val sel = p == selProfile
+                        tv.setTextColor(if (sel) GlassTokens.ACTIVE_PILL_TEXT_DARK else GlassTokens.TEXT_PRIMARY)
+                        tv.background = GradientDrawable().apply {
+                            cornerRadius = dp(16).toFloat()
+                            if (sel) {
+                                setColor(GlassTokens.ACTIVE_PILL_LIGHT)
+                            } else {
+                                setColor(GlassTokens.SUBTLE_PILL_FILL)
+                                setStroke(dp(1), GlassTokens.SUBTLE_PILL_STROKE)
+                            }
+                        }
+                    }
+                    subtitleView.text = "${selProfile.label} · ${selProfile.subtitle}"
+                }
+
+                bankList.forEach { profile ->
+                    val tv = TextView(context).apply {
+                        text = profile.shortBadge
+                        textSize = 11.5f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                        setPadding(dp(13), dp(7), dp(13), dp(7))
+                        setOnClickListener {
+                            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            selProfile = profile
+                            onProfileSelected(profile)
+                            refreshChips()
+                        }
+                    }
+                    chipViews.add(profile to tv)
+                    chipRow.addView(tv, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = dp(6) })
+                }
+                refreshChips()
+                scroll.addView(chipRow)
+                filterCol.addView(scroll)
+                filterCol.addView(subtitleView)
+
+                val strengthRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val strLabel = TextView(context).apply {
+                    text = "INT ${(curStr * 100f).roundToInt()}%"
+                    textSize = 10.5f
+                    setTextColor(GlassTokens.OPTICAL_GOLD)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                }
+                val seek = SeekBar(context).apply {
+                    max = 100
+                    progress = (curStr * 100f).roundToInt().coerceIn(0, 100)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                            if (!fromUser) return
+                            curStr = p / 100f
+                            strLabel.text = "INT $p%"
+                            onStrengthChanged(curStr)
+                        }
+                        override fun onStartTrackingTouch(sb: SeekBar?) {}
+                        override fun onStopTrackingTouch(sb: SeekBar?) {}
+                    })
+                }
+                strengthRow.addView(strLabel, LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT))
+                strengthRow.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                filterCol.addView(strengthRow)
+
+                contentArea.addView(filterCol)
             }
-            subtitleView.text = selectedProfile.subtitle
+            box.post { syncSlot3WithCard() }
         }
 
-        LeicaColorProfile.values().forEach { profile ->
+        tabLabels.forEachIndexed { idx, title ->
             val tv = TextView(context).apply {
-                text = profile.shortBadge
-                textSize = 11.5f
+                text = title
+                gravity = Gravity.CENTER
+                textSize = 10.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setPadding(dp(13), dp(7), dp(13), dp(7))
+                setPadding(dp(4), dp(7), dp(4), dp(7))
                 setOnClickListener {
                     it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    selectedProfile = profile
-                    onProfileSelected(profile)
-                    updateChipHighlights()
+                    activeTab = idx
+                    renderTabContent()
                 }
             }
-            chipViews.add(profile to tv)
-            chipRow.addView(tv, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6) })
+            tabButtons.add(tv)
+            tabBar.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
-        updateChipHighlights()
-        scroll.addView(chipRow)
-        box.addView(scroll)
-        box.addView(subtitleView)
 
-        val strengthRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val strLabel = TextView(context).apply {
-            text = "INT ${(currentStrength * 100f).roundToInt()}%"
-            textSize = 10.5f
-            setTextColor(GlassTokens.OPTICAL_GOLD)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        }
-        val seek = SeekBar(context).apply {
-            max = 100
-            progress = (currentStrength * 100f).roundToInt().coerceIn(0, 100)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    strLabel.text = "INT $p%"
-                    onStrengthChanged(p / 100f)
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        }
-        strengthRow.addView(strLabel, LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT))
-        strengthRow.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        box.addView(strengthRow)
+        box.addView(tabBar)
+        box.addView(contentArea)
+        renderTabContent()
 
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -328,18 +522,20 @@ class LiquidBottomSheetController(
             Gravity.TOP
         ).apply {
             topMargin = topOffsetPx
-            leftMargin = dp(16)
-            rightMargin = dp(16)
+            leftMargin = dp(14)
+            rightMargin = dp(14)
         }
         presentCard(ActiveOverlaySheet.LEICA_LUT_STRIP, box, lp, cornerRadiusDp = 22, dimBackdrop = false, slideFromBottom = false)
     }
 
     // -------------------------------------------------------------------------
-    // 3. Liquid Glass Settings Bottom Sheet (Drag-to-dismiss + zero clutter)
+    // 3. Elevated Liquid Glass Settings Sheet (Strictly ABOVE bottom dock!)
     // -------------------------------------------------------------------------
     data class SettingsCallbacks(
         val getSaveMode: () -> RecordSaveMode,
         val setSaveMode: (RecordSaveMode) -> Unit,
+        val getOutputFormat: () -> VideoOutputFormat,
+        val setOutputFormat: (VideoOutputFormat) -> Unit,
         val getQuality: () -> VideoQualityPreset,
         val setQuality: (VideoQualityPreset) -> Unit,
         val getCodec: () -> VideoCodecChoice,
@@ -375,10 +571,7 @@ class LiquidBottomSheetController(
             setPadding(dp(16), dp(10), dp(16), dp(14))
         }
 
-        // Drag-to-dismiss grabber handle
-        val handleWrap = FrameLayout(context).apply {
-            setPadding(0, dp(2), 0, dp(10))
-        }
+        val handleWrap = FrameLayout(context).apply { setPadding(0, dp(2), 0, dp(10)) }
         val handleBar = View(context).apply {
             background = GradientDrawable().apply {
                 cornerRadius = dp(2).toFloat()
@@ -407,7 +600,8 @@ class LiquidBottomSheetController(
             items: List<Pair<T, String>>,
             selected: () -> T,
             onPick: (T) -> Unit,
-            goldActive: Boolean = false
+            goldActive: Boolean = false,
+            externalRefreshers: MutableList<() -> Unit>? = null
         ) {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -418,7 +612,7 @@ class LiquidBottomSheetController(
                 }
             }
             val buttons = mutableListOf<Pair<T, TextView>>()
-            fun refresh() {
+            val refresh = {
                 val cur = selected()
                 for ((item, tv) in buttons) {
                     val isSel = item == cur
@@ -442,17 +636,22 @@ class LiquidBottomSheetController(
                     }
                 }
             }
+            externalRefreshers?.add(refresh)
             for ((item, title) in items) {
                 val tv = TextView(context).apply {
                     text = title
                     gravity = Gravity.CENTER
-                    textSize = 11f
+                    textSize = 10.8f
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setPadding(dp(4), dp(9), dp(4), dp(9))
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
                     setOnClickListener {
                         it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         onPick(item)
-                        refresh()
+                        if (externalRefreshers != null) {
+                            externalRefreshers.forEach { r -> r() }
+                        } else {
+                            refresh()
+                        }
                     }
                 }
                 buttons.add(item to tv)
@@ -465,38 +664,78 @@ class LiquidBottomSheetController(
             ).apply { bottomMargin = dp(4) })
         }
 
-        // Section 1: Dual Save Mode (3 MP4 / 1 MP4 / 2 MP4)
-        sectionTitle("Guardado de Grabación Dual")
-        val saveDetail = TextView(context).apply {
-            text = cb.getSaveMode().detail
-            textSize = 11f
+        // Section 1: Video Output Container & Quality Tier (MP4 / MP4 Master Pro / WebM VP9)
+        sectionTitle("Formato de Archivo de Video")
+        val formatDetail = TextView(context).apply {
+            text = "${cb.getOutputFormat().detail} · aplica resolución elegida"
+            textSize = 10.5f
             setTextColor(GlassTokens.OPTICAL_GOLD)
             setPadding(dp(2), 0, 0, dp(4))
         }
         addSegmentedBar(
             items = listOf(
-                RecordSaveMode.ALL_THREE_MP4 to "3 MP4 · Todo",
-                RecordSaveMode.COMBINED_SINGLE_MP4 to "1 MP4 · Junto",
-                RecordSaveMode.SEPARATE_DUAL_MP4 to "2 MP4 · A+B"
+                VideoOutputFormat.MP4_STANDARD to "MP4 Estándar",
+                VideoOutputFormat.MP4_CINEMA_MASTER to "MP4 Master",
+                VideoOutputFormat.WEBM_VP9_OPUS to "WebM VP9"
+            ),
+            selected = cb.getOutputFormat,
+            onPick = {
+                cb.setOutputFormat(it)
+                formatDetail.text = "${it.detail} · aplica resolución elegida"
+            },
+            goldActive = true
+        )
+        col.addView(formatDetail)
+
+        // Section 2: Full Resolution & FPS Matrix (720p30, 1080p30/60, 4K30/60/120, 8K30)
+        sectionTitle("Resolución y FPS (Aplicada al Formato)")
+        val qualityRefreshers = mutableListOf<() -> Unit>()
+        addSegmentedBar(
+            items = listOf(
+                VideoQualityPreset.HD_720P_30 to "720p30",
+                VideoQualityPreset.FHD_1080P_30 to "1080p30",
+                VideoQualityPreset.FHD_1080P_60 to "1080p60",
+                VideoQualityPreset.UHD_4K_30 to "4K30"
+            ),
+            selected = cb.getQuality,
+            onPick = cb.setQuality,
+            externalRefreshers = qualityRefreshers
+        )
+        addSegmentedBar(
+            items = listOf(
+                VideoQualityPreset.UHD_4K_60 to "4K60 Pro",
+                VideoQualityPreset.UHD_4K_120 to "4K120 Pro",
+                VideoQualityPreset.UHD_8K_30 to "8K30 Pro"
+            ),
+            selected = cb.getQuality,
+            onPick = cb.setQuality,
+            goldActive = true,
+            externalRefreshers = qualityRefreshers
+        )
+
+        // Section 3: Dual Recording Output Mode (3 / 1 / 2 files)
+        sectionTitle("Archivos de Grabación Dual")
+        val saveDetail = TextView(context).apply {
+            text = cb.getSaveMode().detail
+            textSize = 10.5f
+            setTextColor(GlassTokens.TEXT_SECONDARY)
+            setPadding(dp(2), 0, 0, dp(4))
+        }
+        addSegmentedBar(
+            items = listOf(
+                RecordSaveMode.ALL_THREE_MP4 to "3 · Todo",
+                RecordSaveMode.COMBINED_SINGLE_MP4 to "1 · Junto",
+                RecordSaveMode.SEPARATE_DUAL_MP4 to "2 · A+B"
             ),
             selected = cb.getSaveMode,
             onPick = {
                 cb.setSaveMode(it)
                 saveDetail.text = it.detail
-            },
-            goldActive = true
+            }
         )
         col.addView(saveDetail)
 
-        // Section 2: Quality & FPS
-        sectionTitle("Resolución y Cuadros por Segundo")
-        addSegmentedBar(
-            items = VideoQualityPreset.values().map { it to it.shortBadge },
-            selected = cb.getQuality,
-            onPick = cb.setQuality
-        )
-
-        // Section 3: Stabilization (OIS / EIS+OIS / OFF)
+        // Section 4: Stabilization (OIS / EIS+OIS / OFF)
         sectionTitle("Estabilización Óptica y Electrónica")
         addSegmentedBar(
             items = listOf(
@@ -508,8 +747,8 @@ class LiquidBottomSheetController(
             onPick = cb.setStabilization
         )
 
-        // Section 4: Codec & Bitrate
-        sectionTitle("Códec y Bitrate")
+        // Section 5: Codec & Bitrate (up to 200 Mbps Master!)
+        sectionTitle("Códec MP4 y Bitrate")
         addSegmentedBar(
             items = listOf(
                 VideoCodecChoice.HEVC_H265 to "HEVC H.265",
@@ -519,21 +758,21 @@ class LiquidBottomSheetController(
             onPick = cb.setCodec
         )
         addSegmentedBar(
-            items = listOf(20, 35, 50, 80, 100).map { it to "${it}M" },
+            items = listOf(20, 50, 80, 120, 160, 200).map { it to "${it}M" },
             selected = cb.getBitrate,
             onPick = cb.setBitrate
         )
 
-        // Section 5: Quick Hardware Toggles (Flash, HDR10 HLG, Leica Photo Frame)
-        sectionTitle("Óptica, Luz y Marco Leica")
+        // Section 6: RAW DNG, Flash, HDR HLG10 & EXIF Frame
+        sectionTitle("Foto RAW, Luz y Marco Óptico")
         val hwRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         fun addQuickToggle(label: String, isOn: () -> Boolean, onToggle: () -> Unit) {
             val tv = TextView(context).apply {
                 text = label
                 gravity = Gravity.CENTER
-                textSize = 11f
+                textSize = 10.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setPadding(dp(6), dp(10), dp(6), dp(10))
+                setPadding(dp(4), dp(9), dp(4), dp(9))
             }
             fun style() {
                 val active = isOn()
@@ -551,8 +790,12 @@ class LiquidBottomSheetController(
             }
             style()
             hwRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(6)
+                rightMargin = dp(5)
             })
+        }
+        addQuickToggle("RAW DNG", { cb.getManual().rawDngEnabled }) {
+            val m = cb.getManual()
+            cb.updateManual(m.copy(rawDngEnabled = !m.rawDngEnabled), true)
         }
         addQuickToggle("Flash LED", { cb.getManual().torchEnabled }) {
             val m = cb.getManual()
@@ -562,13 +805,13 @@ class LiquidBottomSheetController(
             val m = cb.getManual()
             cb.updateManual(m.copy(hdrHlg10Enabled = !m.hdrHlg10Enabled), true)
         }
-        addQuickToggle("Marco Leica", { cb.getManual().leicaWatermarkEnabled }) {
+        addQuickToggle("Marco", { cb.getManual().leicaWatermarkEnabled }) {
             val m = cb.getManual()
             cb.updateManual(m.copy(leicaWatermarkEnabled = !m.leicaWatermarkEnabled), false)
         }
         col.addView(hwRow)
 
-        // Section 6: Pro Cinema Monitors (2x3 grid + Pure Viewfinder reset)
+        // Section 7: Pro Cinema Monitors
         val monHeaderRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -583,7 +826,7 @@ class LiquidBottomSheetController(
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val monitorUpdaters = mutableListOf<() -> Unit>()
-        val btnCleanAll = TextView(context).apply {
+        monHeaderRow.addView(TextView(context).apply {
             text = "Visor Puro (OFF)"
             textSize = 10.5f
             setTextColor(GlassTokens.OPTICAL_GOLD)
@@ -593,8 +836,7 @@ class LiquidBottomSheetController(
                 cb.updateMonitors(MonitorToggleState(false, false, false, false, false, false))
                 monitorUpdaters.forEach { u -> u() }
             }
-        }
-        monHeaderRow.addView(btnCleanAll)
+        })
         col.addView(monHeaderRow)
 
         fun buildMonitorRow(items: List<Triple<String, (MonitorToggleState) -> Boolean, (MonitorToggleState) -> MonitorToggleState>>) {
@@ -603,9 +845,9 @@ class LiquidBottomSheetController(
                 val tv = TextView(context).apply {
                     text = title
                     gravity = Gravity.CENTER
-                    textSize = 11f
+                    textSize = 10.8f
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setPadding(dp(6), dp(9), dp(6), dp(9))
+                    setPadding(dp(6), dp(8), dp(6), dp(8))
                 }
                 val refreshBtn = {
                     val on = getter(cb.getMonitors())
@@ -644,7 +886,7 @@ class LiquidBottomSheetController(
             Triple("Peaking", { it.peaking }, { it.copy(peaking = !it.peaking) })
         ))
 
-        // Section 7: Expandable Inline Camera2 HW Diagnostic
+        // Section 8: Expandable Inline Camera2 HW Diagnostic
         sectionTitle("Diagnóstico Hardware Camera2")
         val hwReportBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -675,7 +917,7 @@ class LiquidBottomSheetController(
             }
             setOnClickListener {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Xiaomi15TPro_HW", cb.getHwReport()))
+                cm.setPrimaryClip(ClipData.newPlainText("HyperDualCam_HW", cb.getHwReport()))
                 Toast.makeText(context, "Informe copiado", Toast.LENGTH_SHORT).show()
             }
         }
@@ -686,11 +928,11 @@ class LiquidBottomSheetController(
         ).apply { topMargin = dp(8) })
 
         val btnExpandHw = TextView(context).apply {
-            text = "Sensores, Lentes y Estado Dual  ▸"
-            textSize = 12f
+            text = "Sensores, RAW, 8K/120fps y Estado Dual  ▸"
+            textSize = 11.5f
             setTextColor(GlassTokens.TEXT_PRIMARY)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(dp(12), dp(11), dp(12), dp(11))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             background = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
                 setColor(GlassTokens.SUBTLE_PILL_FILL)
@@ -700,7 +942,7 @@ class LiquidBottomSheetController(
                 val open = hwReportBox.visibility != View.VISIBLE
                 hwReportText.text = cb.getHwReport()
                 hwReportBox.visibility = if (open) View.VISIBLE else View.GONE
-                text = if (open) "Sensores, Lentes y Estado Dual  ▾" else "Sensores, Lentes y Estado Dual  ▸"
+                text = if (open) "Sensores, RAW, 8K/120fps y Estado Dual  ▾" else "Sensores, RAW, 8K/120fps y Estado Dual  ▸"
             }
         }
         col.addView(btnExpandHw, LinearLayout.LayoutParams(
@@ -731,7 +973,7 @@ class LiquidBottomSheetController(
     }
 
     // -------------------------------------------------------------------------
-    // 4. Quick Gallery Liquid Glass Sheet (Elevated above dock + Exact Built-In Viewer)
+    // 4. Visual Quick Gallery Liquid Glass Sheet (Real Thumbnails + Format/Duration Badges)
     // -------------------------------------------------------------------------
     fun showGallerySheet(
         topClearancePx: Int,
@@ -744,10 +986,10 @@ class LiquidBottomSheetController(
         }
         val rootCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(14))
+            setPadding(dp(14), dp(10), dp(14), dp(14))
         }
 
-        val handleWrap = FrameLayout(context).apply { setPadding(0, dp(2), 0, dp(10)) }
+        val handleWrap = FrameLayout(context).apply { setPadding(0, dp(2), 0, dp(8)) }
         val handleBar = View(context).apply {
             background = GradientDrawable().apply {
                 cornerRadius = dp(2).toFloat()
@@ -759,7 +1001,7 @@ class LiquidBottomSheetController(
         rootCard.addView(handleWrap)
 
         rootCard.addView(TextView(context).apply {
-            text = "CAPTURAS HYPERDUALCAM (${items.size})"
+            text = "GALERÍA VISUAL HYPERDUALCAM (${items.size})"
             textSize = 11f
             letterSpacing = 0.08f
             setTextColor(GlassTokens.OPTICAL_GOLD)
@@ -792,52 +1034,97 @@ class LiquidBottomSheetController(
         } else {
             val scroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false }
             val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            items.take(18).forEach { item ->
+
+            items.take(20).forEach { item ->
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setPadding(dp(8), dp(8), dp(10), dp(8))
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(14).toFloat()
+                        cornerRadius = dp(16).toFloat()
                         setColor(GlassTokens.SUBTLE_PILL_FILL)
                         setStroke(dp(1), GlassTokens.SUBTLE_PILL_STROKE)
                     }
                     setOnClickListener { openExactPreview(item) }
                 }
+
+                // 58dp x 58dp Visual Preview Thumbnail with Format Pill Overlay
+                val thumbFrame = FrameLayout(context).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12).toFloat()
+                        setColor(0xFF141824.toInt())
+                    }
+                    clipToOutline = true
+                }
+                GlassUiHelpers.applyRoundedGlassShadow(thumbFrame, dp(12).toFloat(), 0f)
+
+                val thumbImg = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                }
+                val badgePill = TextView(context).apply {
+                    text = item.formatBadge
+                    textSize = 8.5f
+                    setTextColor(Color.WHITE)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setPadding(dp(5), dp(1), dp(5), dp(1))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(6).toFloat()
+                        setColor(
+                            when (item.formatBadge) {
+                                "RAW" -> 0xDDF5C451.toInt()
+                                "WEBM" -> 0xDD10B981.toInt()
+                                "MASTER" -> 0xDDE2001A.toInt()
+                                else -> 0xCC0D1018.toInt()
+                            }
+                        )
+                    }
+                    if (item.formatBadge == "RAW") setTextColor(Color.BLACK)
+                }
+                thumbFrame.addView(thumbImg, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                thumbFrame.addView(badgePill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                    rightMargin = dp(3)
+                    bottomMargin = dp(3)
+                })
+
+                // Load cached or async visual thumbnail
+                loadThumbnailInto(item.uri, item.isVideo, thumbImg)
+
+                row.addView(thumbFrame, LinearLayout.LayoutParams(dp(58), dp(58)).apply { rightMargin = dp(10) })
+
                 val infoCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                val durStr = if (item.isVideo && item.durationMs > 0L) {
+                    val s = item.durationMs / 1000L
+                    " · %02d:%02d".format(s / 60, s % 60)
+                } else {
+                    ""
+                }
                 infoCol.addView(TextView(context).apply {
-                    text = if (item.roleLabel.isNotEmpty()) "${item.roleLabel} · ${item.displayName}" else item.displayName
-                    textSize = 11.5f
+                    text = if (item.roleLabel.isNotEmpty()) "${item.roleLabel}$durStr" else item.formatBadge
+                    textSize = 12f
                     maxLines = 1
                     setTextColor(GlassTokens.TEXT_PRIMARY)
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 })
                 infoCol.addView(TextView(context).apply {
-                    text = if (item.isVideo) "Video MP4 · Toca para reproducir" else "Foto JPEG · Toca para ver"
+                    text = item.displayName
                     textSize = 10f
+                    maxLines = 1
                     setTextColor(GlassTokens.TEXT_SECONDARY)
                 })
                 row.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-                val mime = if (item.isVideo) "video/mp4" else "image/jpeg"
-                val btnOpen = TextView(context).apply {
-                    text = "Ver"
-                    textSize = 11f
-                    setTextColor(GlassTokens.ACTIVE_PILL_TEXT_DARK)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(10).toFloat()
-                        setColor(GlassTokens.ACTIVE_PILL_LIGHT)
-                    }
-                    setOnClickListener { openExactPreview(item) }
+                val mime = when {
+                    item.isVideo && item.displayName.endsWith(".webm", ignoreCase = true) -> "video/webm"
+                    item.isVideo -> "video/mp4"
+                    item.displayName.endsWith(".dng", ignoreCase = true) -> "image/x-adobe-dng"
+                    else -> "image/jpeg"
                 }
                 val btnShare = TextView(context).apply {
                     text = "Enviar"
-                    textSize = 11f
+                    textSize = 10.5f
                     setTextColor(GlassTokens.TEXT_PRIMARY)
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setPadding(dp(10), dp(7), dp(10), dp(7))
                     background = GradientDrawable().apply {
                         cornerRadius = dp(10).toFloat()
                         setColor(0x28FFFFFF)
@@ -855,13 +1142,12 @@ class LiquidBottomSheetController(
                         }
                     }
                 }
-                row.addView(btnOpen, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
                 row.addView(btnShare, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
 
                 listCol.addView(row, LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(6) })
+                ).apply { bottomMargin = dp(7) })
             }
             scroll.addView(listCol)
             rootCard.addView(scroll, LinearLayout.LayoutParams(
@@ -871,8 +1157,8 @@ class LiquidBottomSheetController(
         }
 
         val screenH = context.resources.displayMetrics.heightPixels
-        val availableH = (screenH - topClearancePx - bottomDockClearancePx - dp(12)).coerceAtLeast(dp(220))
-        val maxH = minOf(availableH, (screenH * 0.48f).toInt())
+        val availableH = (screenH - topClearancePx - bottomDockClearancePx - dp(12)).coerceAtLeast(dp(230))
+        val maxH = minOf(availableH, (screenH * 0.52f).toInt())
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             if (items.size > 3) maxH else ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -883,6 +1169,57 @@ class LiquidBottomSheetController(
             bottomMargin = bottomDockClearancePx
         }
         presentCard(ActiveOverlaySheet.GALLERY_SHEET, rootCard, lp, cornerRadiusDp = 26, dimBackdrop = true, slideFromBottom = true)
+    }
+
+    private fun loadThumbnailInto(uri: Uri, isVideo: Boolean, target: ImageView) {
+        val key = uri.toString()
+        val cached = thumbCache.get(key)
+        if (cached != null && !cached.isRecycled) {
+            target.setImageBitmap(cached)
+            return
+        }
+        target.tag = key
+        thread(isDaemon = true) {
+            val bmp = decodeMediaThumbnail(uri, isVideo)
+            if (bmp != null) {
+                thumbCache.put(key, bmp)
+                mainHandler.post {
+                    if (target.tag == key) {
+                        target.setImageBitmap(bmp)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodeMediaThumbnail(uri: Uri, isVideo: Boolean): Bitmap? {
+        return try {
+            if (isVideo) {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(context, uri)
+                    val frame = mmr.getFrameAtTime(250_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: mmr.getFrameAtTime(0L)
+                    frame?.let {
+                        val scaled = Bitmap.createScaledBitmap(it, 160, 160, true)
+                        if (scaled !== it) it.recycle()
+                        scaled
+                    }
+                } finally {
+                    try { mmr.release() } catch (_: Throwable) {}
+                }
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                val minSide = minOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+                var sample = 1
+                while (minSide / sample > 240) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun attachDragToDismiss(handle: View, card: View) {

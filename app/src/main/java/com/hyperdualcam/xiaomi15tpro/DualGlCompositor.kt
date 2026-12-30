@@ -45,8 +45,6 @@ class DualGlCompositor(
             }
         """.trimIndent()
 
-        // Build dedicated fragment shader per camera texture unit (uTextureA / uTextureB)
-        // Eliminates OES texture-unit aliasing on Android 16 / Arm Immortalis-G925 ANGLE
         private fun buildCameraFragmentShader(samplerName: String): String = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
@@ -56,6 +54,8 @@ class DualGlCompositor(
             uniform vec2 uCropScale;
             uniform int uColorProfile;
             uniform float uProfileStrength;
+            uniform float uBeautyStrength;
+            uniform float uSuperMoon;
             uniform int uOverlayFlags;
             uniform int uShapeMode;
             uniform float uAspect;
@@ -66,12 +66,63 @@ class DualGlCompositor(
                 return dot(c, vec3(0.299, 0.587, 0.114));
             }
 
+            vec3 sampleCam(vec2 uv) {
+                vec2 sUv = (uTexMatrix * vec4(clamp(uv, 0.001, 0.999), 0.0, 1.0)).xy;
+                return texture2D($samplerName, sUv).rgb;
+            }
+
+            vec3 applySkinBeauty(vec3 center, vec2 cUv, float amount) {
+                if (amount <= 0.01) return center;
+                float step = 0.0032 * (0.6 + amount * 0.7);
+                vec3 s1 = sampleCam(cUv + vec2(step, 0.0));
+                vec3 s2 = sampleCam(cUv - vec2(step, 0.0));
+                vec3 s3 = sampleCam(cUv + vec2(0.0, step));
+                vec3 s4 = sampleCam(cUv - vec2(0.0, step));
+
+                float w1 = exp(-dot(s1 - center, s1 - center) * 34.0);
+                float w2 = exp(-dot(s2 - center, s2 - center) * 34.0);
+                float w3 = exp(-dot(s3 - center, s3 - center) * 34.0);
+                float w4 = exp(-dot(s4 - center, s4 - center) * 34.0);
+                float wSum = 1.0 + w1 + w2 + w3 + w4;
+                vec3 smoothCol = (center + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / wSum;
+
+                // Broad inclusive YCbCr skin-tone mask (protects eyes, hair & background sharpness)
+                float y = calcLuma(center);
+                float cb = 0.5 - 0.168736 * center.r - 0.331264 * center.g + 0.5 * center.b;
+                float cr = 0.5 + 0.5 * center.r - 0.418688 * center.g - 0.081312 * center.b;
+                float skinCb = smoothstep(0.26, 0.34, cb) * (1.0 - smoothstep(0.47, 0.54, cb));
+                float skinCr = smoothstep(0.50, 0.55, cr) * (1.0 - smoothstep(0.71, 0.78, cr));
+                float skinY = smoothstep(0.14, 0.24, y);
+                float skinMask = clamp(skinCb * skinCr * skinY, 0.0, 1.0);
+
+                // Subtle healthy radiance + slight warm glow on skin only
+                vec3 radiant = smoothCol * (1.0 + 0.055 * amount) + vec3(0.012, 0.004, 0.002) * amount;
+                return clamp(mix(center, radiant, skinMask * amount * 0.88), 0.0, 1.0);
+            }
+
+            vec3 applySuperMoon(vec3 center, vec2 cUv) {
+                float step = 0.0020;
+                vec3 blur = (
+                    sampleCam(cUv + vec2(step, 0.0)) +
+                    sampleCam(cUv - vec2(step, 0.0)) +
+                    sampleCam(cUv + vec2(0.0, step)) +
+                    sampleCam(cUv - vec2(0.0, step))
+                ) * 0.25;
+                float luma = calcLuma(center);
+                float skyMask = smoothstep(0.035, 0.15, luma);
+                vec3 detail = center + (center - blur) * (0.95 * smoothstep(0.12, 0.40, luma));
+                vec3 clean = clamp(detail * skyMask, 0.0, 1.0);
+                // Slight crisp neutral-silver lunar contrast curve
+                return clamp(mix(clean, smoothstep(0.02, 0.98, clean), 0.28), 0.0, 1.0);
+            }
+
             vec3 applyLeicaProfile(vec3 col, vec2 uv, int profile, float strength) {
                 vec3 res = col;
                 vec2 d = uv - vec2(0.5);
                 float distSq = dot(d, d);
 
                 if (profile == 1) {
+                    // Leica Vibrant
                     vec3 curved = smoothstep(-0.03, 1.02, col);
                     curved = mix(col, curved * curved * (3.0 - 2.0 * curved), 0.42);
                     float curLuma = calcLuma(curved);
@@ -81,6 +132,7 @@ class DualGlCompositor(
                     float vig = 1.0 - distSq * 0.26;
                     res = clamp(sat * vig, 0.0, 1.0);
                 } else if (profile == 2) {
+                    // Leica Authentic
                     vec3 shadowCurve = pow(clamp(col, 0.0, 1.0), vec3(1.12));
                     shadowCurve = shadowCurve / (shadowCurve + vec3(0.14)) * 1.14;
                     float curLuma = calcLuma(shadowCurve);
@@ -91,16 +143,65 @@ class DualGlCompositor(
                     float vig = 1.0 - distSq * 0.58;
                     res = clamp(muted * vig, 0.0, 1.0);
                 } else if (profile == 3) {
+                    // Leica Monochrome HC
                     float bw = dot(col, vec3(0.36, 0.53, 0.11));
                     float contrast = smoothstep(0.04, 0.96, bw);
                     contrast = mix(bw, contrast * contrast * (3.0 - 2.0 * contrast), 0.55);
                     float vig = 1.0 - distSq * 0.42;
                     res = vec3(clamp(contrast * vig, 0.0, 1.0));
                 } else if (profile == 4) {
+                    // Cinema Flat Log
                     vec3 lifted = log(1.0 + col * 9.0) / log(10.0);
                     lifted = mix(vec3(0.07), vec3(0.92), lifted);
                     float curLuma = calcLuma(lifted);
                     res = clamp(mix(vec3(curLuma), lifted, 0.78), 0.0, 1.0);
+                } else if (profile == 5) {
+                    // Leica Sepia Cine
+                    float bw = dot(col, vec3(0.32, 0.55, 0.13));
+                    float c = smoothstep(0.03, 0.97, bw);
+                    vec3 sepia = vec3(c * 1.10, c * 0.95, c * 0.76);
+                    float vig = 1.0 - distSq * 0.48;
+                    res = clamp(sepia * vig, 0.0, 1.0);
+                } else if (profile == 6) {
+                    // Leica Blue Nocturnal
+                    float curLuma = calcLuma(col);
+                    vec3 cool = mix(vec3(curLuma), col, 0.94);
+                    cool.r *= 0.91;
+                    cool.g *= 0.99;
+                    cool.b *= 1.12;
+                    cool = pow(clamp(cool, 0.0, 1.0), vec3(1.06));
+                    float vig = 1.0 - distSq * 0.40;
+                    res = clamp(cool * vig, 0.0, 1.0);
+                } else if (profile == 7) {
+                    // Normal Vivid Natural (clean, no heavy vignette)
+                    float curLuma = calcLuma(col);
+                    vec3 sat = mix(vec3(curLuma), col, 1.28);
+                    res = clamp(mix(sat, smoothstep(0.01, 0.99, sat), 0.18), 0.0, 1.0);
+                } else if (profile == 8) {
+                    // Normal Warm Gold
+                    vec3 warm = col;
+                    warm.r *= 1.09;
+                    warm.g *= 1.03;
+                    warm.b *= 0.89;
+                    float curLuma = calcLuma(warm);
+                    res = clamp(mix(vec3(curLuma), warm, 1.10), 0.0, 1.0);
+                } else if (profile == 9) {
+                    // Normal Cool Nordic
+                    vec3 cool = col;
+                    cool.r *= 0.93;
+                    cool.g *= 1.01;
+                    cool.b *= 1.11;
+                    res = clamp(mix(cool, smoothstep(0.02, 0.98, cool), 0.16), 0.0, 1.0);
+                } else if (profile == 10) {
+                    // Cinema Teal & Orange
+                    float l = calcLuma(col);
+                    vec3 shadowTint = vec3(0.0, 0.09, 0.13) * (1.0 - smoothstep(0.0, 0.55, l));
+                    vec3 hiTint = vec3(0.11, 0.04, -0.05) * smoothstep(0.35, 0.95, l);
+                    vec3 graded = col + shadowTint + hiTint;
+                    float gLuma = calcLuma(graded);
+                    graded = mix(vec3(gLuma), graded, 1.16);
+                    float vig = 1.0 - distSq * 0.24;
+                    res = clamp(graded * vig, 0.0, 1.0);
                 }
                 return mix(col, res, clamp(strength, 0.0, 1.0));
             }
@@ -133,8 +234,14 @@ class DualGlCompositor(
                 }
 
                 vec2 centeredUv = (vRawUv - vec2(0.5)) * uCropScale + vec2(0.5);
-                vec2 sampledUv = (uTexMatrix * vec4(centeredUv, 0.0, 1.0)).xy;
-                vec3 color = texture2D($samplerName, sampledUv).rgb;
+                vec3 color = sampleCam(centeredUv);
+
+                if (uBeautyStrength > 0.01) {
+                    color = applySkinBeauty(color, centeredUv, uBeautyStrength);
+                }
+                if (uSuperMoon > 0.5) {
+                    color = applySuperMoon(color, centeredUv);
+                }
                 color = applyLeicaProfile(color, vRawUv, uColorProfile, uProfileStrength);
 
                 if (uOverlayFlags > 0) {
@@ -280,6 +387,8 @@ class DualGlCompositor(
         val uCropScaleLoc: Int,
         val uColorProfileLoc: Int,
         val uProfileStrengthLoc: Int,
+        val uBeautyStrengthLoc: Int,
+        val uSuperMoonLoc: Int,
         val uOverlayFlagsLoc: Int,
         val uShapeModeLoc: Int,
         val uAspectLoc: Int,
@@ -378,6 +487,11 @@ class DualGlCompositor(
     @Volatile var pipShape: PipShape = PipShape.ROUNDED_RECT
     @Volatile var colorProfile: LeicaColorProfile = LeicaColorProfile.LEICA_VIBRANT
     @Volatile var profileStrength: Float = 1.0f
+    @Volatile var beautyStrength: Float = 0f
+    @Volatile var beautyTarget: BeautyTarget = BeautyTarget.FRONT_ONLY
+    @Volatile var camAIsFront: Boolean = false
+    @Volatile var camBIsFront: Boolean = true
+    @Volatile var superMoonMode: Boolean = false
     @Volatile var zebrasEnabled: Boolean = false
     @Volatile var focusPeakingEnabled: Boolean = false
     @Volatile var histogramEnabled: Boolean = false
@@ -786,6 +900,8 @@ class DualGlCompositor(
             uCropScaleLoc = GLES20.glGetUniformLocation(pid, "uCropScale"),
             uColorProfileLoc = GLES20.glGetUniformLocation(pid, "uColorProfile"),
             uProfileStrengthLoc = GLES20.glGetUniformLocation(pid, "uProfileStrength"),
+            uBeautyStrengthLoc = GLES20.glGetUniformLocation(pid, "uBeautyStrength"),
+            uSuperMoonLoc = GLES20.glGetUniformLocation(pid, "uSuperMoon"),
             uOverlayFlagsLoc = GLES20.glGetUniformLocation(pid, "uOverlayFlags"),
             uShapeModeLoc = GLES20.glGetUniformLocation(pid, "uShapeMode"),
             uAspectLoc = GLES20.glGetUniformLocation(pid, "uAspect"),
@@ -1137,12 +1253,12 @@ class DualGlCompositor(
                 GLES20.glViewport(0, 0, targetW, targetH)
                 drawCameraSourceQuad(primaryIsB, targetW, targetH, overlayFlags, 0)
 
-                val pipW = (targetW * pipScale.coerceIn(0.20f, 0.48f)).toInt().coerceAtLeast(64)
+                val pipW = (targetW * pipScale.coerceIn(0.18f, 0.50f)).toInt().coerceAtLeast(64)
                 val pipH = if (pipShape == PipShape.CIRCLE) pipW else (pipW * 1.38f).toInt()
-                val cx = (pipNormX.coerceIn(0.14f, 0.86f) * targetW).toInt()
-                val cyGl = ((1f - pipNormY.coerceIn(0.14f, 0.86f)) * targetH).toInt()
-                val vx = (cx - pipW / 2).coerceIn(12, (targetW - pipW - 12).coerceAtLeast(12))
-                val vy = (cyGl - pipH / 2).coerceIn(12, (targetH - pipH - 12).coerceAtLeast(12))
+                val cx = (pipNormX.coerceIn(0.06f, 0.94f) * targetW).toInt()
+                val cyGl = ((1f - pipNormY.coerceIn(0.05f, 0.95f)) * targetH).toInt()
+                val vx = (cx - pipW / 2).coerceIn(4, (targetW - pipW - 4).coerceAtLeast(4))
+                val vy = (cyGl - pipH / 2).coerceIn(4, (targetH - pipH - 4).coerceAtLeast(4))
 
                 GLES20.glViewport(vx, vy, pipW, pipH)
                 val shapeCode = when (pipShape) {
@@ -1206,6 +1322,16 @@ class DualGlCompositor(
         GLES20.glUniform2f(prog.uCropScaleLoc, cropX, cropY)
         if (prog.uColorProfileLoc >= 0) GLES20.glUniform1i(prog.uColorProfileLoc, colorProfile.shaderCode)
         if (prog.uProfileStrengthLoc >= 0) GLES20.glUniform1f(prog.uProfileStrengthLoc, profileStrength)
+        val applyBeautyHere = beautyStrength > 0.01f && when (beautyTarget) {
+            BeautyTarget.ALL_CAMERAS -> true
+            BeautyTarget.FRONT_ONLY -> if (isCamB) camBIsFront else camAIsFront
+        }
+        if (prog.uBeautyStrengthLoc >= 0) {
+            GLES20.glUniform1f(prog.uBeautyStrengthLoc, if (applyBeautyHere) beautyStrength else 0f)
+        }
+        if (prog.uSuperMoonLoc >= 0) {
+            GLES20.glUniform1f(prog.uSuperMoonLoc, if (superMoonMode && !isCamB) 1f else 0f)
+        }
         if (prog.uOverlayFlagsLoc >= 0) GLES20.glUniform1i(prog.uOverlayFlagsLoc, overlayFlags)
         if (prog.uShapeModeLoc >= 0) GLES20.glUniform1i(prog.uShapeModeLoc, shapeMode)
         if (prog.uAspectLoc >= 0) GLES20.glUniform1f(prog.uAspectLoc, dstAspect)
