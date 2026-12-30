@@ -40,6 +40,12 @@
         </activity>
 
         <activity
+            android:name=".MediaPreviewActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <activity
             android:name=".CrashReportActivity"
             android:exported="false"
             android:process=":crash_reporter"

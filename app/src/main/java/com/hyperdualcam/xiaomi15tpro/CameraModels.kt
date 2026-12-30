@@ -1,12 +1,13 @@
 package com.hyperdualcam.xiaomi15tpro
 
 import android.hardware.camera2.CameraMetadata
+import kotlin.math.roundToInt
 
 enum class CameraSessionMode(val label: String, val shortLabel: String, val subtitle: String) {
-    DUAL_BACK_FRONT("Dual: Trasera + Selfie", "B+F", "Par HAL oficial {0,1} · 15–115mm + 32MP"),
-    DUAL_REAR_LENSES("Dual: 2 Lentes Traseros", "2×R", "Sub-lentes físicos 23mm + 114mm 5x"),
-    SINGLE_PRO_BACK("Pro Única: Trasera 100x", "100x", "Multi-lente ID 5 · 0.6x–100x · 4K60 HLG10"),
-    SINGLE_PRO_FRONT("Pro Única: Selfie 32MP", "32MP", "Sensor frontal 21mm f/2.2 · 4K HDR")
+    DUAL_BACK_FRONT("Dual: Trasera + Selfie", "B+F", "Trasera + Frontal simultáneas (Par HAL concurrente)"),
+    DUAL_REAR_LENSES("Dual: 2 Lentes Traseros", "2×R", "Doble óptica trasera simultánea (si el HAL expone sub-lentes)"),
+    SINGLE_PRO_BACK("Pro Única: Trasera Máx", "PRO", "Cámara lógica principal de máximo zoom · 4K60 HLG10"),
+    SINGLE_PRO_FRONT("Pro Única: Frontal", "SELF", "Sensor frontal en máxima resolución · 4K HDR")
 }
 
 enum class DualLayoutMode(val label: String, val shortLabel: String, val code: Int) {
@@ -90,12 +91,56 @@ object Xiaomi15TProOptics {
         FocalPreset(5.0f, "115", "115mm", "Master Periscope", isMasterLens = true)
     )
 
-    fun estimateEquivalentMm(zoomRatio: Float, isFront: Boolean): Int {
-        if (isFront) return (21f * zoomRatio.coerceAtLeast(1f)).toInt()
-        return (23f * zoomRatio).toInt().coerceAtLeast(12)
+    fun buildAdaptiveStandardPresets(
+        minZoom: Float,
+        maxZoom: Float,
+        baseEq35mm: Int = 23,
+        isXiaomiLeica: Boolean = true
+    ): List<FocalPreset> {
+        if (isXiaomiLeica && minZoom <= 0.68f && maxZoom >= 4.8f) {
+            return STANDARD_PRESETS
+        }
+        val baseMm = baseEq35mm.coerceIn(18, 30)
+        val hasUw = minZoom <= 0.72f
+        val stops: List<Float> = when {
+            hasUw && maxZoom >= 4.8f -> listOf(minZoom.coerceAtLeast(0.5f), 1.0f, 2.0f, 5.0f)
+            hasUw && maxZoom >= 2.8f -> listOf(minZoom.coerceAtLeast(0.5f), 1.0f, 2.0f, 3.0f)
+            hasUw -> listOf(minZoom.coerceAtLeast(0.5f), 1.0f, 1.5f, maxZoom.coerceAtMost(2.5f))
+            maxZoom >= 4.8f -> listOf(1.0f, 2.0f, 3.0f, 5.0f)
+            maxZoom >= 2.8f -> listOf(1.0f, 1.5f, 2.0f, maxZoom.coerceAtMost(4.0f))
+            else -> listOf(1.0f, 1.2f, 1.5f, maxZoom.coerceAtLeast(1.8f))
+        }
+        return stops.map { z ->
+            val clamped = z.coerceIn(minZoom, maxZoom)
+            val label = if (clamped < 1f || (clamped < 10f && kotlin.math.abs(clamped - clamped.roundToInt()) > 0.08f)) {
+                "%.1fx".format(clamped)
+            } else {
+                "${clamped.roundToInt()}x"
+            }
+            val mm = (baseMm * clamped).roundToInt().coerceAtLeast(12)
+            FocalPreset(clamped, label, "${mm}mm", "Optical ${mm}mm")
+        }
     }
 
-    fun estimateApertureLabel(zoomRatio: Float, isFront: Boolean): String {
+    fun estimateEquivalentMm(zoomRatio: Float, isFront: Boolean, baseEq35mm: Int? = null): Int {
+        val base = baseEq35mm ?: if (isFront) 21 else 23
+        if (isFront) return (base * zoomRatio.coerceAtLeast(1f)).toInt()
+        return (base * zoomRatio).toInt().coerceAtLeast(12)
+    }
+
+    fun estimateApertureLabel(
+        zoomRatio: Float,
+        isFront: Boolean,
+        realAperture: Float? = null,
+        isXiaomi15TPro: Boolean = true
+    ): String {
+        if (!isXiaomi15TPro && realAperture != null && realAperture > 0.8f) {
+            return if (kotlin.math.abs(realAperture * 10f - (realAperture * 10f).roundToInt()) < 0.08f) {
+                "f/%.1f".format(realAperture)
+            } else {
+                "f/%.2f".format(realAperture)
+            }
+        }
         if (isFront) return "f/2.2"
         return when {
             zoomRatio < 0.85f -> "f/2.2"
@@ -146,6 +191,7 @@ data class CameraLensDescriptor(
     val minZoom: Float,
     val maxZoom: Float,
     val focalLengthsMm: List<Float>,
+    val apertures: List<Float> = emptyList(),
     val equivalent35mm: Int,
     val supportsOis: Boolean,
     val supportsVideoStabilization: Boolean,

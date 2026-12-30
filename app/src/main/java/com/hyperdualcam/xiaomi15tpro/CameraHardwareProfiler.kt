@@ -7,6 +7,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.os.Build
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -17,6 +18,12 @@ class CameraHardwareProfiler(private val context: Context) {
     data class HardwareProfile(
         val deviceModel: String,
         val socHardware: String,
+        val isXiaomiFamily: Boolean,
+        val isXiaomiLeicaFlagship: Boolean,
+        val isXiaomi15TPro: Boolean,
+        val watermarkTitle: String,
+        val watermarkBadge: String,
+        val filePrefix: String,
         val hasConcurrentFeatureFlag: Boolean,
         val concurrentPairs: List<Set<String>>,
         val lenses: List<CameraLensDescriptor>,
@@ -33,8 +40,8 @@ class CameraHardwareProfiler(private val context: Context) {
         } catch (_: Throwable) {
         }
 
-        // Probe auxiliary IDs 2..6 safely (Xiaomi 15T Pro exposes 2=23mm, 3=15mm, 4=114mm, 5=100x Logical)
-        for (auxId in 2..6) {
+        // Probe auxiliary IDs 2..8 safely across Xiaomi / Samsung / OnePlus / Pixel HALs
+        for (auxId in 2..8) {
             val idStr = auxId.toString()
             if (!discoveredIds.contains(idStr)) {
                 try {
@@ -79,7 +86,7 @@ class CameraHardwareProfiler(private val context: Context) {
         val backLenses = descriptors.filter { it.lensFacing == CameraCharacteristics.LENS_FACING_BACK }
         val frontLenses = descriptors.filter { it.lensFacing == CameraCharacteristics.LENS_FACING_FRONT }
 
-        // Select officially certified HAL concurrent pair (e.g., {0, 1} on Xiaomi 15T Pro)
+        // Select officially certified HAL concurrent pair (e.g., {0, 1} on Xiaomi 15T Pro, Galaxy, Pixel)
         var concBack: CameraLensDescriptor? = null
         var concFront: CameraLensDescriptor? = null
         for (pair in concurrentPairs) {
@@ -102,21 +109,72 @@ class CameraHardwareProfiler(private val context: Context) {
                 ?: frontLenses.firstOrNull()
         }
 
-        // For Single Pro Back mode, prefer the highest-zoom logical multi-camera (e.g. ID 5 with 0.6x-100x on Xiaomi 15T Pro)
+        // For Single Pro Back mode, prefer the highest-zoom logical multi-camera (e.g., ID 5 100x on Xiaomi 15T Pro)
         val proUltraBack = backLenses
             .filter { it.isLogicalMultiCamera }
             .maxByOrNull { it.maxZoom }
+            ?: backLenses.maxByOrNull { it.maxZoom }
             ?: concBack
 
         val extraBacks = backLenses.filter { it.cameraId != concBack?.cameraId }
 
+        val mfgUpper = Build.MANUFACTURER.orEmpty().trim().uppercase(Locale.US)
+        val brandUpper = Build.BRAND.orEmpty().trim().uppercase(Locale.US)
+        val modelUpper = Build.MODEL.orEmpty().trim().uppercase(Locale.US)
+
+        val isXiaomiFamily = mfgUpper.contains("XIAOMI") ||
+            brandUpper.contains("XIAOMI") ||
+            brandUpper.contains("REDMI") ||
+            brandUpper.contains("POCO")
+
+        val isXiaomi15TPro = isXiaomiFamily && (
+            modelUpper.contains("2506BPN68G") ||
+                modelUpper.contains("15T PRO") ||
+                modelUpper.contains("15TPRO")
+            )
+
+        val isXiaomiLeicaFlagship = isXiaomi15TPro || (isXiaomiFamily && (
+            modelUpper.contains("15T") ||
+                modelUpper.contains("15 ULTRA") ||
+                modelUpper.contains("15 PRO") ||
+                modelUpper.contains("14T") ||
+                modelUpper.contains("14 ULTRA") ||
+                modelUpper.contains("14 PRO") ||
+                modelUpper.contains("13T") ||
+                modelUpper.contains("13 ULTRA") ||
+                modelUpper.contains("13 PRO") ||
+                modelUpper.contains("LEICA")
+            ))
+
+        val watermarkTitle = when {
+            isXiaomi15TPro -> "XIAOMI 15T PRO"
+            modelUpper.startsWith(mfgUpper) -> modelUpper
+            else -> "$mfgUpper $modelUpper".trim()
+        }
+
+        val watermarkBadge = when {
+            isXiaomi15TPro -> "15T"
+            isXiaomiLeicaFlagship -> "PRO"
+            isXiaomiFamily -> "MI"
+            else -> "DUAL"
+        }
+
+        val safeModelTag = modelUpper.replace(Regex("[^A-Z0-9]+"), "").take(12).ifEmpty { "Android" }
+        val filePrefix = if (isXiaomi15TPro) "15TPro" else safeModelTag
+
         return HardwareProfile(
-            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
             socHardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}".trim()
             } else {
                 Build.HARDWARE
             },
+            isXiaomiFamily = isXiaomiFamily,
+            isXiaomiLeicaFlagship = isXiaomiLeicaFlagship,
+            isXiaomi15TPro = isXiaomi15TPro,
+            watermarkTitle = watermarkTitle,
+            watermarkBadge = watermarkBadge,
+            filePrefix = filePrefix,
             hasConcurrentFeatureFlag = hasConcurrentFlag,
             concurrentPairs = concurrentPairs,
             lenses = descriptors,
@@ -160,6 +218,8 @@ class CameraHardwareProfiler(private val context: Context) {
 
             val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList()
                 ?: listOf(4.7f)
+            val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.toList()
+                ?: emptyList()
             val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             val eq35mm = if (physSize != null && physSize.width > 0f && physSize.height > 0f) {
                 val diag = sqrt(physSize.width * physSize.width + physSize.height * physSize.height)
@@ -217,7 +277,8 @@ class CameraHardwareProfiler(private val context: Context) {
                 else -> "Externa"
             }
             val subTag = if (isSubCamera) " [Física]" else if (isLogical) " [Lógica Multi-Lente]" else ""
-            val summary = "ID $cameraId · $facingName ~${eq35mm}mm$subTag (Zoom ${"%.1f".format(minZoom)}x-${"%.1f".format(maxZoom)}x)"
+            val apTag = apertures.firstOrNull()?.let { " f/${"%.2f".format(it)}" } ?: ""
+            val summary = "ID $cameraId · $facingName ~${eq35mm}mm$apTag$subTag (Zoom ${"%.1f".format(minZoom)}x-${"%.1f".format(maxZoom)}x)"
 
             CameraLensDescriptor(
                 cameraId = cameraId,
@@ -228,6 +289,7 @@ class CameraHardwareProfiler(private val context: Context) {
                 minZoom = minZoom,
                 maxZoom = maxZoom,
                 focalLengthsMm = focals,
+                apertures = apertures,
                 equivalent35mm = eq35mm,
                 supportsOis = supportsOis,
                 supportsVideoStabilization = supportsEis,
@@ -250,20 +312,32 @@ class CameraHardwareProfiler(private val context: Context) {
 
     fun formatDiagnosticReport(profile: HardwareProfile): String {
         val sb = StringBuilder()
+        val profileTag = when {
+            profile.isXiaomi15TPro -> "Xiaomi Leica 15T Pro (Calibrado)"
+            profile.isXiaomiLeicaFlagship -> "Xiaomi Leica Series"
+            profile.isXiaomiFamily -> "Xiaomi / HyperOS"
+            else -> "Android Camera2 Universal"
+        }
         sb.appendLine("Dispositivo: ${profile.deviceModel}")
+        sb.appendLine("Perfil Óptico: $profileTag")
         sb.appendLine("Procesador / ISP: ${profile.socHardware}")
         sb.appendLine("Android SDK: ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         sb.appendLine("Concurrent HAL: ${if (profile.hasConcurrentFeatureFlag) "SÍ" else "No"} · Pares: ${profile.concurrentPairs}")
         sb.appendLine("Dual B+F: ID ${profile.concurrentBackCamera?.cameraId} + ID ${profile.primaryFrontCamera?.cameraId}")
-        sb.appendLine("Pro 100x: ID ${profile.proUltraZoomBackCamera?.cameraId} (${"%.0f".format(profile.proUltraZoomBackCamera?.maxZoom ?: 10f)}x)")
+        sb.appendLine("Pro Máx Zoom: ID ${profile.proUltraZoomBackCamera?.cameraId} (${"%.0f".format(profile.proUltraZoomBackCamera?.maxZoom ?: 10f)}x)")
         sb.appendLine("")
         sb.appendLine("Ópticas Detectadas (${profile.lenses.size}):")
-        for (lens in profile.lenses) {
-            val afTag = if (lens.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) "PDAF" else "FF"
-            sb.appendLine("• ${lens.summaryLabel}")
-            sb.appendLine("   OIS:${if (lens.supportsOis) "Sí" else "No"} | EIS:${if (lens.supportsVideoStabilization) "Sí" else "No"} | AF:$afTag | HLG10:${if (lens.supportsHlg10) "Sí" else "No"}")
-            if (lens.physicalSubIds.isNotEmpty()) {
-                sb.appendLine("   Sub-lentes físicos: ${lens.physicalSubIds.joinToString(", ")}")
+        profile.lenses.forEach { l ->
+            val lvl = when (l.hardwareLevel) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                else -> "LEGACY"
+            }
+            sb.appendLine("• ${l.summaryLabel}")
+            sb.appendLine("  $lvl | OIS:${if (l.supportsOis) "Sí" else "No"} | EIS:${if (l.supportsVideoStabilization) "Sí" else "No"} | HLG10:${if (l.supportsHlg10) "Sí" else "No"}")
+            if (l.physicalSubIds.isNotEmpty()) {
+                sb.appendLine("  Sub-lentes físicos: ${l.physicalSubIds.joinToString(", ")}")
             }
         }
         return sb.toString().trim()

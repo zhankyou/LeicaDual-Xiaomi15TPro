@@ -102,7 +102,7 @@ class LiquidBottomSheetController(
     ) {
         scrimView.removeAllViews()
         scrimView.visibility = View.VISIBLE
-        scrimView.setBackgroundColor(if (dimBackdrop) 0x3A000000 else Color.TRANSPARENT)
+        scrimView.setBackgroundColor(if (dimBackdrop) 0x24000000 else Color.TRANSPARENT)
 
         activeSheet = sheet
         activeContentCard = card
@@ -364,7 +364,7 @@ class LiquidBottomSheetController(
         val peaking: Boolean
     )
 
-    fun showSettingsBottomSheet(bottomSafePx: Int, cb: SettingsCallbacks) {
+    fun showSettingsBottomSheet(topClearancePx: Int, bottomDockClearancePx: Int, cb: SettingsCallbacks) {
         if (activeSheet == ActiveOverlaySheet.SETTINGS_SHEET) {
             dismiss()
             return
@@ -710,7 +710,9 @@ class LiquidBottomSheetController(
         col.addView(hwReportBox)
 
         scroll.addView(col)
-        val maxSheetH = (context.resources.displayMetrics.heightPixels * 0.58f).toInt()
+        val screenH = context.resources.displayMetrics.heightPixels
+        val availableH = (screenH - topClearancePx - bottomDockClearancePx - dp(12)).coerceAtLeast(dp(240))
+        val maxSheetH = minOf(availableH, (screenH * 0.54f).toInt())
         rootCard.addView(scroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -721,17 +723,21 @@ class LiquidBottomSheetController(
             maxSheetH,
             Gravity.BOTTOM
         ).apply {
-            leftMargin = dp(8)
-            rightMargin = dp(8)
-            bottomMargin = bottomSafePx + dp(6)
+            leftMargin = dp(10)
+            rightMargin = dp(10)
+            bottomMargin = bottomDockClearancePx
         }
-        presentCard(ActiveOverlaySheet.SETTINGS_SHEET, rootCard, lp, cornerRadiusDp = 28, dimBackdrop = true, slideFromBottom = true)
+        presentCard(ActiveOverlaySheet.SETTINGS_SHEET, rootCard, lp, cornerRadiusDp = 26, dimBackdrop = true, slideFromBottom = true)
     }
 
     // -------------------------------------------------------------------------
-    // 4. Quick Gallery Liquid Glass Bottom Sheet
+    // 4. Quick Gallery Liquid Glass Sheet (Elevated above dock + Exact Built-In Viewer)
     // -------------------------------------------------------------------------
-    fun showGallerySheet(bottomSafePx: Int, items: List<DualVideoRecorder.SavedMediaItem>) {
+    fun showGallerySheet(
+        topClearancePx: Int,
+        bottomDockClearancePx: Int,
+        items: List<DualVideoRecorder.SavedMediaItem>
+    ) {
         if (activeSheet == ActiveOverlaySheet.GALLERY_SHEET) {
             dismiss()
             return
@@ -753,7 +759,7 @@ class LiquidBottomSheetController(
         rootCard.addView(handleWrap)
 
         rootCard.addView(TextView(context).apply {
-            text = "CAPTURAS RECIENTES (${items.size})"
+            text = "CAPTURAS HYPERDUALCAM (${items.size})"
             textSize = 11f
             letterSpacing = 0.08f
             setTextColor(GlassTokens.OPTICAL_GOLD)
@@ -761,9 +767,24 @@ class LiquidBottomSheetController(
             setPadding(dp(2), 0, 0, dp(8))
         })
 
+        fun openExactPreview(item: DualVideoRecorder.SavedMediaItem) {
+            dismiss()
+            try {
+                val previewIntent = Intent(context, MediaPreviewActivity::class.java).apply {
+                    putExtra(MediaPreviewActivity.EXTRA_URI, item.uri.toString())
+                    putExtra(MediaPreviewActivity.EXTRA_IS_VIDEO, item.isVideo)
+                    putExtra(MediaPreviewActivity.EXTRA_TITLE, item.displayName)
+                    putExtra(MediaPreviewActivity.EXTRA_ROLE, item.roleLabel)
+                }
+                context.startActivity(previewIntent)
+            } catch (_: Throwable) {
+                Toast.makeText(context, "No se pudo abrir ${item.displayName}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         if (items.isEmpty()) {
             rootCard.addView(TextView(context).apply {
-                text = "Aún no hay videos ni fotos en esta sesión.\nSe guardan automáticamente en Películas/HyperDualCam y DCIM/HyperDualCam."
+                text = "Aún no hay videos ni fotos guardados.\nSe guardan automáticamente en Películas/HyperDualCam y DCIM/HyperDualCam."
                 textSize = 12f
                 setTextColor(GlassTokens.TEXT_SECONDARY)
                 setPadding(dp(4), dp(12), dp(4), dp(16))
@@ -771,7 +792,7 @@ class LiquidBottomSheetController(
         } else {
             val scroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false }
             val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            items.take(12).forEach { item ->
+            items.take(18).forEach { item ->
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -781,16 +802,18 @@ class LiquidBottomSheetController(
                         setColor(GlassTokens.SUBTLE_PILL_FILL)
                         setStroke(dp(1), GlassTokens.SUBTLE_PILL_STROKE)
                     }
+                    setOnClickListener { openExactPreview(item) }
                 }
                 val infoCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
                 infoCol.addView(TextView(context).apply {
                     text = if (item.roleLabel.isNotEmpty()) "${item.roleLabel} · ${item.displayName}" else item.displayName
-                    textSize = 12f
+                    textSize = 11.5f
+                    maxLines = 1
                     setTextColor(GlassTokens.TEXT_PRIMARY)
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 })
                 infoCol.addView(TextView(context).apply {
-                    text = if (item.isVideo) "Video MP4 · Películas/HyperDualCam" else "Foto JPEG · DCIM/HyperDualCam"
+                    text = if (item.isVideo) "Video MP4 · Toca para reproducir" else "Foto JPEG · Toca para ver"
                     textSize = 10f
                     setTextColor(GlassTokens.TEXT_SECONDARY)
                 })
@@ -798,26 +821,16 @@ class LiquidBottomSheetController(
 
                 val mime = if (item.isVideo) "video/mp4" else "image/jpeg"
                 val btnOpen = TextView(context).apply {
-                    text = "Abrir"
+                    text = "Ver"
                     textSize = 11f
                     setTextColor(GlassTokens.ACTIVE_PILL_TEXT_DARK)
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setPadding(dp(11), dp(6), dp(11), dp(6))
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
                     background = GradientDrawable().apply {
                         cornerRadius = dp(10).toFloat()
                         setColor(GlassTokens.ACTIVE_PILL_LIGHT)
                     }
-                    setOnClickListener {
-                        try {
-                            val i = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(item.uri, mime)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(i, item.displayName))
-                        } catch (_: Throwable) {
-                            Toast.makeText(context, "Abre el archivo en la Galería de Xiaomi", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    setOnClickListener { openExactPreview(item) }
                 }
                 val btnShare = TextView(context).apply {
                     text = "Enviar"
@@ -834,6 +847,7 @@ class LiquidBottomSheetController(
                             val i = Intent(Intent.ACTION_SEND).apply {
                                 type = mime
                                 putExtra(Intent.EXTRA_STREAM, item.uri)
+                                clipData = ClipData.newRawUri(item.displayName, item.uri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             context.startActivity(Intent.createChooser(i, "Compartir ${item.displayName}"))
@@ -856,17 +870,19 @@ class LiquidBottomSheetController(
             ))
         }
 
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.48f).toInt()
+        val screenH = context.resources.displayMetrics.heightPixels
+        val availableH = (screenH - topClearancePx - bottomDockClearancePx - dp(12)).coerceAtLeast(dp(220))
+        val maxH = minOf(availableH, (screenH * 0.48f).toInt())
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             if (items.size > 3) maxH else ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
         ).apply {
-            leftMargin = dp(8)
-            rightMargin = dp(8)
-            bottomMargin = bottomSafePx + dp(6)
+            leftMargin = dp(10)
+            rightMargin = dp(10)
+            bottomMargin = bottomDockClearancePx
         }
-        presentCard(ActiveOverlaySheet.GALLERY_SHEET, rootCard, lp, cornerRadiusDp = 28, dimBackdrop = true, slideFromBottom = true)
+        presentCard(ActiveOverlaySheet.GALLERY_SHEET, rootCard, lp, cornerRadiusDp = 26, dimBackdrop = true, slideFromBottom = true)
     }
 
     private fun attachDragToDismiss(handle: View, card: View) {

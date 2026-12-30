@@ -1,6 +1,7 @@
 package com.hyperdualcam.xiaomi15tpro
 
 import android.annotation.SuppressLint
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -14,6 +15,7 @@ import android.media.MediaRecorder
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
@@ -39,7 +41,8 @@ class DualVideoRecorder(
         val uri: Uri,
         val displayName: String,
         val isVideo: Boolean,
-        val roleLabel: String = ""
+        val roleLabel: String = "",
+        val dateAddedSec: Long = System.currentTimeMillis() / 1000L
     )
 
     private class StreamEncoderPipe(
@@ -65,6 +68,9 @@ class DualVideoRecorder(
         @Volatile var audioTrackIndex: Int = -1
         @Volatile var muxerStarted: Boolean = false
         @Volatile var writtenVideoFrames: Int = 0
+        @Volatile private var waitingForFirstKeyframe: Boolean = true
+        private var videoBasePtsUs: Long = -1L
+        private var audioBasePtsUs: Long = -1L
         private var lastVideoPtsUs: Long = -1L
         private var lastAudioPtsUs: Long = -1L
         val muxerLock = Any()
@@ -116,6 +122,10 @@ class DualVideoRecorder(
                         setInteger(MediaFormat.KEY_BIT_RATE, cand.bitrate)
                         setInteger(MediaFormat.KEY_FRAME_RATE, cand.fps)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                        // CRITICAL for MediaTek MT6991 / HEVC: disable B-frame reordering so PTS stays strictly 1.0x real-time
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        }
                     }
                     codec = MediaCodec.createEncoderByType(cand.mime)
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -156,6 +166,8 @@ class DualVideoRecorder(
             }
             val info = MediaCodec.BufferInfo()
             var eosSpin = 0
+            val minStepUs = (1_000_000L / fps.coerceAtLeast(30)).coerceAtLeast(16_667L)
+
             while (true) {
                 val outIdx = try {
                     vCodec.dequeueOutputBuffer(info, if (sendEos) 8_000L else 0L)
@@ -163,7 +175,7 @@ class DualVideoRecorder(
                     break
                 }
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!sendEos || ++eosSpin > 14) break
+                    if (!sendEos || ++eosSpin > 16) break
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     synchronized(muxerLock) {
                         if (!muxerStarted && videoTrackIndex < 0) {
@@ -179,16 +191,35 @@ class DualVideoRecorder(
                     if (info.size > 0 && encoded != null) {
                         synchronized(muxerLock) {
                             if (muxerStarted && videoTrackIndex >= 0) {
-                                if (info.presentationTimeUs <= lastVideoPtsUs) {
-                                    info.presentationTimeUs = lastVideoPtsUs + 1_000L
-                                }
-                                lastVideoPtsUs = info.presentationTimeUs
-                                encoded.position(info.offset)
-                                encoded.limit(info.offset + info.size)
-                                try {
-                                    muxer?.writeSampleData(videoTrackIndex, encoded, info)
-                                    writtenVideoFrames++
-                                } catch (_: Throwable) {
+                                val isSync = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                if (waitingForFirstKeyframe && !isSync) {
+                                    // Wait for first clean IDR keyframe after muxer starts
+                                    try {
+                                        val req = Bundle().apply {
+                                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                        }
+                                        vCodec.setParameters(req)
+                                    } catch (_: Throwable) {
+                                    }
+                                } else {
+                                    waitingForFirstKeyframe = false
+                                    if (videoBasePtsUs < 0L) {
+                                        videoBasePtsUs = info.presentationTimeUs
+                                    }
+                                    var normalizedPts = (info.presentationTimeUs - videoBasePtsUs).coerceAtLeast(0L)
+                                    if (lastVideoPtsUs >= 0L && normalizedPts <= lastVideoPtsUs) {
+                                        // Guard monotonicity without crushing timestamps to 1ms bursts
+                                        normalizedPts = lastVideoPtsUs + minStepUs
+                                    }
+                                    info.presentationTimeUs = normalizedPts
+                                    lastVideoPtsUs = normalizedPts
+                                    encoded.position(info.offset)
+                                    encoded.limit(info.offset + info.size)
+                                    try {
+                                        muxer?.writeSampleData(videoTrackIndex, encoded, info)
+                                        writtenVideoFrames++
+                                    } catch (_: Throwable) {
+                                    }
                                 }
                             }
                         }
@@ -226,10 +257,15 @@ class DualVideoRecorder(
                     if (info.size > 0 && encoded != null) {
                         synchronized(muxerLock) {
                             if (muxerStarted && audioTrackIndex >= 0) {
-                                if (info.presentationTimeUs <= lastAudioPtsUs) {
-                                    info.presentationTimeUs = lastAudioPtsUs + 1_000L
+                                if (audioBasePtsUs < 0L) {
+                                    audioBasePtsUs = info.presentationTimeUs
                                 }
-                                lastAudioPtsUs = info.presentationTimeUs
+                                var normalizedPts = (info.presentationTimeUs - audioBasePtsUs).coerceAtLeast(0L)
+                                if (lastAudioPtsUs >= 0L && normalizedPts <= lastAudioPtsUs) {
+                                    normalizedPts = lastAudioPtsUs + 21_333L // exact 1024-sample AAC frame @ 48kHz
+                                }
+                                info.presentationTimeUs = normalizedPts
+                                lastAudioPtsUs = normalizedPts
                                 encoded.position(info.offset)
                                 encoded.limit(info.offset + info.size)
                                 try {
@@ -249,6 +285,14 @@ class DualVideoRecorder(
             if (!muxerStarted && videoTrackIndex >= 0 && audioTrackIndex >= 0) {
                 muxer?.start()
                 muxerStarted = true
+                // Request immediate IDR sync frame right as muxer opens so clip starts instantly at t=0
+                try {
+                    val req = Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    }
+                    videoCodec?.setParameters(req)
+                } catch (_: Throwable) {
+                }
             }
         }
 
@@ -333,16 +377,14 @@ class DualVideoRecorder(
         quality: VideoQualityPreset,
         codecChoice: VideoCodecChoice,
         bitrateMbps: Int,
-        orientationHintDegrees: Int
+        orientationHintDegrees: Int,
+        filePrefix: String = "15TPro"
     ) {
         if (isRecordingFlag.getAndSet(true)) return
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val cacheDir = File(context.cacheDir, "recordings").apply { mkdirs() }
 
-        // Effective recording modes:
-        // In single-camera mode, always record 1 full-quality MP4.
-        // In dual-camera mode, support: ALL_THREE_MP4 (Combined + CamA + CamB), COMBINED_SINGLE_MP4, or SEPARATE_DUAL_MP4.
         val wantCombined = !dualActive ||
             saveMode == RecordSaveMode.COMBINED_SINGLE_MP4 ||
             saveMode == RecordSaveMode.ALL_THREE_MP4
@@ -364,13 +406,15 @@ class DualVideoRecorder(
             var pipeA: StreamEncoderPipe? = null
             var pipeB: StreamEncoderPipe? = null
             var audioRecord: AudioRecord? = null
+            var videoDrainThread: Thread? = null
+            val keepVideoDraining = AtomicBoolean(true)
 
             try {
                 if (wantCombined) {
                     val fileName = if (dualActive) {
-                        "HDC_15TPro_Combinado_$stamp.mp4"
+                        "HDC_${filePrefix}_Combinado_$stamp.mp4"
                     } else {
-                        "HDC_15TPro_Pro_$stamp.mp4"
+                        "HDC_${filePrefix}_Pro_$stamp.mp4"
                     }
                     combinedPipe = StreamEncoderPipe(
                         tag = "COMB",
@@ -392,7 +436,7 @@ class DualVideoRecorder(
                         tag = "CAMA",
                         roleLabel = "Trasera A",
                         tempFile = File(cacheDir, "temp_A_$stamp.mp4"),
-                        finalDisplayName = "HDC_15TPro_TraseraA_$stamp.mp4",
+                        finalDisplayName = "HDC_${filePrefix}_TraseraA_$stamp.mp4",
                         width = sepW,
                         height = sepH,
                         fps = 30,
@@ -407,7 +451,7 @@ class DualVideoRecorder(
                             tag = "CAMB",
                             roleLabel = "Frontal B",
                             tempFile = File(cacheDir, "temp_B_$stamp.mp4"),
-                            finalDisplayName = "HDC_15TPro_FrontalB_$stamp.mp4",
+                            finalDisplayName = "HDC_${filePrefix}_FrontalB_$stamp.mp4",
                             width = sepW,
                             height = sepH,
                             fps = 30,
@@ -417,8 +461,24 @@ class DualVideoRecorder(
                         ).apply { prepare() }
                         pipes.add(pipeB)
                     } catch (_: Throwable) {
-                        // Graceful degradation if hardware encoder runs out of instances
                         pipeB = null
+                    }
+                }
+
+                // Shared 0-based epoch for rock-solid 1.00x A/V synchronization across all MP4 pipes
+                val recordEpochNs = System.nanoTime()
+
+                // Dedicated non-blocking video drain thread (decoupled from AudioRecord.read() 43ms blocks!)
+                videoDrainThread = thread(name = "DualVideoDrain") {
+                    while (keepVideoDraining.get()) {
+                        for (p in pipes) {
+                            p.drainVideo(sendEos = false)
+                        }
+                        try {
+                            Thread.sleep(4)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                     }
                 }
 
@@ -431,7 +491,8 @@ class DualVideoRecorder(
                     surfaceA = pipeA?.inputSurface,
                     surfaceB = pipeB?.inputSurface,
                     separateW = pipeA?.actualWidth ?: sepW,
-                    separateH = pipeA?.actualHeight ?: sepH
+                    separateH = pipeA?.actualHeight ?: sepH,
+                    recordingEpochNs = recordEpochNs
                 ) {
                     synchronized(attachLatch) {
                         attached = true
@@ -468,11 +529,12 @@ class DualVideoRecorder(
                     audioRecord?.startRecording()
                 }
 
-                val byteBuf = ByteArray(4096)
-                val shortSample = ShortArray(2048)
+                val byteBuf = ByteArray(2048) // ~21.3ms chunks for snappy A/V sync
+                val shortSample = ShortArray(1024)
+                var totalAudioSamples = 0L
 
                 while (isRecordingFlag.get()) {
-                    val ptsUs = System.nanoTime() / 1000L
+                    val samplePtsUs = (totalAudioSamples * 1_000_000L) / sampleRate
                     if (audioReady && audioRecord != null) {
                         val bytesRead = audioRecord.read(byteBuf, 0, byteBuf.size)
                         if (bytesRead > 0) {
@@ -484,26 +546,24 @@ class DualVideoRecorder(
                             }
                             onAudioLevelDb(computeDbfs(shortSample, samples))
                             for (p in pipes) {
-                                p.feedAudioPcm(byteBuf, bytesRead, ptsUs, endOfStream = false)
+                                p.feedAudioPcm(byteBuf, bytesRead, samplePtsUs, endOfStream = false)
                             }
+                            totalAudioSamples += samples
                         }
                     } else {
                         byteBuf.fill(0)
                         for (p in pipes) {
-                            p.feedAudioPcm(byteBuf, 2048, ptsUs, endOfStream = false)
+                            p.feedAudioPcm(byteBuf, byteBuf.size, samplePtsUs, endOfStream = false)
                         }
-                        Thread.sleep(20)
-                    }
-
-                    for (p in pipes) {
-                        p.drainVideo(sendEos = false)
+                        totalAudioSamples += (byteBuf.size / 2)
+                        Thread.sleep(21)
                     }
                 }
 
-                val endPtsUs = System.nanoTime() / 1000L
+                val endAudioPtsUs = (totalAudioSamples * 1_000_000L) / sampleRate
                 val empty = ByteArray(256)
                 for (p in pipes) {
-                    p.feedAudioPcm(empty, 0, endPtsUs, endOfStream = true)
+                    p.feedAudioPcm(empty, 0, endAudioPtsUs, endOfStream = true)
                 }
             } catch (t: Throwable) {
                 isRecordingFlag.set(false)
@@ -522,6 +582,9 @@ class DualVideoRecorder(
                         try { detachLatch.wait(600) } catch (_: Throwable) {}
                     }
                 }
+
+                keepVideoDraining.set(false)
+                try { videoDrainThread?.join(500) } catch (_: Throwable) {}
 
                 try { audioRecord?.stop() } catch (_: Throwable) {}
                 try { audioRecord?.release() } catch (_: Throwable) {}
@@ -547,14 +610,19 @@ class DualVideoRecorder(
         isRecordingFlag.set(false)
     }
 
-    fun saveSnapshotBitmap(bitmap: Bitmap): SavedMediaItem? {
+    fun saveSnapshotBitmap(bitmap: Bitmap, filePrefix: String = "15TPro"): SavedMediaItem? {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "HDC_15TPro_Leica_$stamp.jpg"
+        val fileName = "HDC_${filePrefix}_Photo_$stamp.jpg"
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
         return try {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/HyperDualCam")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -567,9 +635,10 @@ class DualVideoRecorder(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                values.put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
                 resolver.update(uri, values, null, null)
             }
-            SavedMediaItem(uri, fileName, isVideo = false, roleLabel = "Foto Leica")
+            SavedMediaItem(uri, fileName, isVideo = false, roleLabel = "Foto", dateAddedSec = nowSec)
         } catch (_: Throwable) {
             null
         } finally {
@@ -577,12 +646,107 @@ class DualVideoRecorder(
         }
     }
 
+    /**
+     * Queries MediaStore for this app's own saved recordings and photos inside HyperDualCam folders
+     * so Quick Gallery always opens the exact saved files even across restarts.
+     */
+    fun queryRecentAppMedia(limit: Int = 20): List<SavedMediaItem> {
+        val results = mutableListOf<SavedMediaItem>()
+        val resolver = context.contentResolver
+
+        // 1. Videos in Movies/HyperDualCam
+        try {
+            val vProj = arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.DATE_ADDED
+            )
+            val vSel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Video.Media.IS_PENDING} = 0"
+            } else {
+                "${MediaStore.Video.Media.DISPLAY_NAME} LIKE ?"
+            }
+            val vArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) arrayOf("%HyperDualCam%") else arrayOf("HDC_%")
+            resolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                vProj,
+                vSel,
+                vArgs,
+                "${MediaStore.Video.Media.DATE_ADDED} DESC"
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                val dateCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                var count = 0
+                while (c.moveToNext() && count < limit) {
+                    val id = c.getLong(idCol)
+                    val name = c.getString(nameCol) ?: continue
+                    val added = c.getLong(dateCol)
+                    val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                    val role = when {
+                        name.contains("Combinado", ignoreCase = true) -> "Combinado"
+                        name.contains("TraseraA", ignoreCase = true) || name.contains("CamA", ignoreCase = true) -> "Trasera A"
+                        name.contains("FrontalB", ignoreCase = true) || name.contains("CamB", ignoreCase = true) -> "Frontal B"
+                        else -> "Video Pro"
+                    }
+                    results.add(SavedMediaItem(uri, name, isVideo = true, roleLabel = role, dateAddedSec = added))
+                    count++
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        // 2. Photos in DCIM/HyperDualCam
+        try {
+            val iProj = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_ADDED
+            )
+            val iSel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.IS_PENDING} = 0"
+            } else {
+                "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
+            }
+            val iArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) arrayOf("%HyperDualCam%") else arrayOf("HDC_%")
+            resolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                iProj,
+                iSel,
+                iArgs,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val dateCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                var count = 0
+                while (c.moveToNext() && count < limit) {
+                    val id = c.getLong(idCol)
+                    val name = c.getString(nameCol) ?: continue
+                    val added = c.getLong(dateCol)
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    results.add(SavedMediaItem(uri, name, isVideo = false, roleLabel = "Foto", dateAddedSec = added))
+                    count++
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        return results.sortedByDescending { it.dateAddedSec }.take(limit)
+    }
+
     private fun publishVideoToMediaStore(tempFile: File, displayName: String): Uri? {
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
         return try {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Video.Media.SIZE, tempFile.length())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/HyperDualCam")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -597,6 +761,7 @@ class DualVideoRecorder(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                values.put(MediaStore.Video.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
                 resolver.update(uri, values, null, null)
             } else {
                 MediaScannerConnection.scanFile(context, arrayOf(uri.path), arrayOf("video/mp4"), null)

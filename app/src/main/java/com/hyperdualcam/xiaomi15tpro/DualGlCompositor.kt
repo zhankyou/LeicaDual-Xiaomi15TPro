@@ -307,6 +307,10 @@ class DualGlCompositor(
     private var combinedRecH: Int = 1920
     private var separateRecW: Int = 1080
     private var separateRecH: Int = 1920
+    private var recordingEpochNs: Long = 0L
+    private var lastCombinedPtsNs: Long = -1L
+    private var lastSepAPtsNs: Long = -1L
+    private var lastSepBPtsNs: Long = -1L
 
     private var programCamA: CameraProgram? = null
     private var programCamB: CameraProgram? = null
@@ -400,7 +404,9 @@ class DualGlCompositor(
     data class SnapshotMetadata(
         val applyLeicaFrame: Boolean,
         val lensLabel: String,
-        val exposureLabel: String
+        val exposureLabel: String,
+        val brandTitle: String = "XIAOMI 15T PRO",
+        val badgeText: String = "15T"
     )
 
     fun start(onReady: () -> Unit) {
@@ -521,6 +527,7 @@ class DualGlCompositor(
         surfaceB: Surface?,
         separateW: Int,
         separateH: Int,
+        recordingEpochNs: Long = System.nanoTime(),
         onAttached: () -> Unit
     ) {
         glHandler?.post {
@@ -536,6 +543,10 @@ class DualGlCompositor(
             combinedRecH = combinedH
             separateRecW = separateW
             separateRecH = separateH
+            this.recordingEpochNs = recordingEpochNs
+            lastCombinedPtsNs = -1L
+            lastSepAPtsNs = -1L
+            lastSepBPtsNs = -1L
 
             if (combinedSurface != null) {
                 combinedRecSurface = EGL14.eglCreateWindowSurface(
@@ -939,16 +950,71 @@ class DualGlCompositor(
         if (!hasCamAFrame && !hasCamBFrame) return
 
         timePhase = (timePhase + 0.16f) % 200f
-        val nowPtsNs = System.nanoTime()
+        val nowNs = System.nanoTime()
+        val relPtsNs = if (recordingEpochNs > 0L) (nowNs - recordingEpochNs).coerceAtLeast(0L) else nowNs
 
-        val shouldRenderComposite = forcePreview ||
-            didUpdateA ||
+        val shouldRenderEncoderComposite = didUpdateA ||
             !hasCamAFrame ||
-            (didUpdateB && (nowPtsNs - lastCompositeRenderNs) > 42_000_000L)
+            (didUpdateB && (nowNs - lastCompositeRenderNs) > 42_000_000L)
+        val shouldRenderPreview = forcePreview || shouldRenderEncoderComposite
 
-        // 1. Render Preview (with optional Liquid Glass 3-pass blur + refraction)
-        if (shouldRenderComposite && previewEglSurface !== EGL14.EGL_NO_SURFACE) {
-            lastCompositeRenderNs = nowPtsNs
+        // 1. PRIORITY: Render Combined MP4 encoder surface FIRST (100% clean, 0-based monotonic wall-clock PTS)
+        if (shouldRenderEncoderComposite && combinedRecSurface !== EGL14.EGL_NO_SURFACE) {
+            val pts = if (relPtsNs <= lastCombinedPtsNs) lastCombinedPtsNs + 1_000_000L else relPtsNs
+            if (EGL14.eglMakeCurrent(eglDisplay, combinedRecSurface, combinedRecSurface, eglContext)) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                drawCompositeScene(combinedRecW, combinedRecH, overlayFlags = 0)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, combinedRecSurface, pts)
+                EGL14.eglSwapBuffers(eglDisplay, combinedRecSurface)
+                lastCombinedPtsNs = pts
+            }
+        }
+
+        // 2. PRIORITY: Render Separate Cam A (Rear) MP4 surface — STRICTLY ONLY from Cam A (GL_TEXTURE0 / programCamA)
+        if (didUpdateA && separateRecASurface !== EGL14.EGL_NO_SURFACE && hasCamAFrame) {
+            val ptsA = if (relPtsNs <= lastSepAPtsNs) lastSepAPtsNs + 1_000_000L else relPtsNs
+            if (EGL14.eglMakeCurrent(eglDisplay, separateRecASurface, separateRecASurface, eglContext)) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glViewport(0, 0, separateRecW, separateRecH)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                drawCameraSourceQuad(
+                    isCamB = false,
+                    vpW = separateRecW,
+                    vpH = separateRecH,
+                    overlayFlags = 0,
+                    shapeMode = 0
+                )
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, separateRecASurface, ptsA)
+                EGL14.eglSwapBuffers(eglDisplay, separateRecASurface)
+                lastSepAPtsNs = ptsA
+            }
+        }
+
+        // 3. PRIORITY: Render Separate Cam B (Front / 2nd Rear) MP4 surface — STRICTLY ONLY from Cam B (GL_TEXTURE1 / programCamB)
+        if (didUpdateB && separateRecBSurface !== EGL14.EGL_NO_SURFACE && hasCamBFrame) {
+            val ptsB = if (relPtsNs <= lastSepBPtsNs) lastSepBPtsNs + 1_000_000L else relPtsNs
+            if (EGL14.eglMakeCurrent(eglDisplay, separateRecBSurface, separateRecBSurface, eglContext)) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glViewport(0, 0, separateRecW, separateRecH)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                drawCameraSourceQuad(
+                    isCamB = true,
+                    vpW = separateRecW,
+                    vpH = separateRecH,
+                    overlayFlags = 0,
+                    shapeMode = 0
+                )
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, separateRecBSurface, ptsB)
+                EGL14.eglSwapBuffers(eglDisplay, separateRecBSurface)
+                lastSepBPtsNs = ptsB
+            }
+        }
+
+        // 4. Render Live Preview (with real-time Liquid Glass 3-pass blur + refraction) AFTER encoder surfaces
+        if (shouldRenderPreview && previewEglSurface !== EGL14.EGL_NO_SURFACE) {
+            lastCompositeRenderNs = nowNs
             if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                 val flags = (if (zebrasEnabled) 1 else 0) or (if (focusPeakingEnabled) 2 else 0)
 
@@ -975,59 +1041,7 @@ class DualGlCompositor(
                     sampleHistogram(previewWidth, previewHeight)
                 }
 
-                GLES20.glFlush()
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-            }
-        }
-
-        // 2. Render Combined MP4 encoder surface (100% clean, NO Liquid Glass blur / NO diagnostic overlays)
-        if (shouldRenderComposite && combinedRecSurface !== EGL14.EGL_NO_SURFACE) {
-            if (EGL14.eglMakeCurrent(eglDisplay, combinedRecSurface, combinedRecSurface, eglContext)) {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                drawCompositeScene(combinedRecW, combinedRecH, overlayFlags = 0)
-                GLES20.glFlush()
-                EGLExt.eglPresentationTimeANDROID(eglDisplay, combinedRecSurface, nowPtsNs)
-                EGL14.eglSwapBuffers(eglDisplay, combinedRecSurface)
-            }
-        }
-
-        // 3. Render Separate Cam A (Rear) MP4 surface — STRICTLY ONLY from Cam A (GL_TEXTURE0 / programCamA)
-        if (didUpdateA && separateRecASurface !== EGL14.EGL_NO_SURFACE && hasCamAFrame) {
-            if (EGL14.eglMakeCurrent(eglDisplay, separateRecASurface, separateRecASurface, eglContext)) {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                GLES20.glViewport(0, 0, separateRecW, separateRecH)
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                drawCameraSourceQuad(
-                    isCamB = false,
-                    vpW = separateRecW,
-                    vpH = separateRecH,
-                    overlayFlags = 0,
-                    shapeMode = 0
-                )
-                GLES20.glFlush()
-                EGLExt.eglPresentationTimeANDROID(eglDisplay, separateRecASurface, nowPtsNs)
-                EGL14.eglSwapBuffers(eglDisplay, separateRecASurface)
-            }
-        }
-
-        // 4. Render Separate Cam B (Front / 2nd Rear) MP4 surface — STRICTLY ONLY from Cam B (GL_TEXTURE1 / programCamB)
-        if (didUpdateB && separateRecBSurface !== EGL14.EGL_NO_SURFACE && hasCamBFrame) {
-            if (EGL14.eglMakeCurrent(eglDisplay, separateRecBSurface, separateRecBSurface, eglContext)) {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                GLES20.glViewport(0, 0, separateRecW, separateRecH)
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                drawCameraSourceQuad(
-                    isCamB = true,
-                    vpW = separateRecW,
-                    vpH = separateRecH,
-                    overlayFlags = 0,
-                    shapeMode = 0
-                )
-                GLES20.glFlush()
-                EGLExt.eglPresentationTimeANDROID(eglDisplay, separateRecBSurface, nowPtsNs)
-                EGL14.eglSwapBuffers(eglDisplay, separateRecBSurface)
             }
         }
     }
@@ -1274,7 +1288,7 @@ class DualGlCompositor(
 
         val leftTitleY = barTop + barH * 0.44f
         val leftSubY = barTop + barH * 0.76f
-        canvas.drawText("XIAOMI 15T PRO", padX, leftTitleY, titlePaint)
+        canvas.drawText(meta.brandTitle, padX, leftTitleY, titlePaint)
         val dateStr = SimpleDateFormat("yyyy.MM.dd  HH:mm:ss", Locale.US).format(Date())
         canvas.drawText("${colorProfile.label.uppercase(Locale.US)}  ·  $dateStr", padX, leftSubY, subPaint)
 
@@ -1306,11 +1320,11 @@ class DualGlCompositor(
 
         val dotTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = dotR * 0.82f
+            textSize = if (meta.badgeText.length > 3) dotR * 0.64f else dotR * 0.82f
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create("serif", Typeface.BOLD_ITALIC)
         }
-        canvas.drawText("15T", dotCx, dotCy + dotR * 0.28f, dotTextPaint)
+        canvas.drawText(meta.badgeText, dotCx, dotCy + dotR * 0.26f, dotTextPaint)
         return out
     }
 

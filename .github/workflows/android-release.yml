@@ -23,7 +23,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release create "$TAG_NAME" --title "LeicaDual 15T Pro $TAG_NAME — Edición Xiaomi 15T Pro" --notes-file RELEASE_NOTES.md
+            gh release create "$TAG_NAME" --title "LeicaDual 15T Pro $TAG_NAME — Xiaomi Leica & Android Dual Camera" --notes-file RELEASE_NOTES.md
           fi
           if [ -f "dist/LeicaDual-Xiaomi15TPro-${TAG_NAME}.apk" ]; then
             gh release upload "$TAG_NAME" "dist/LeicaDual-Xiaomi15TPro-${TAG_NAME}.apk" --clobber

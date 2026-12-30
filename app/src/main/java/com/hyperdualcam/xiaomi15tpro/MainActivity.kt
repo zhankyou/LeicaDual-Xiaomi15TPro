@@ -200,9 +200,18 @@ class MainActivity : Activity(), SensorEventListener {
                 uiHandler.post {
                     if (::monitorOverlay.isInitialized && !isFinishing && !isDestroyed) {
                         refreshTopAndBottomUi()
-                        zoomRulerView.setZoomBounds(
-                            cameraController.getMinZoomA(),
-                            cameraController.getMaxZoomA()
+                        val minZ = cameraController.getMinZoomA()
+                        val maxZ = cameraController.getMaxZoomA()
+                        val descA = cameraController.getPrimaryLensDescriptor()
+                        val isLeica = cameraController.hardwareProfile?.isXiaomiLeicaFlagship ?: true
+                        zoomRulerView.setZoomBounds(minZ, maxZ)
+                        zoomRulerView.setStandardPresets(
+                            Xiaomi15TProOptics.buildAdaptiveStandardPresets(
+                                minZoom = minZ,
+                                maxZoom = maxZ,
+                                baseEq35mm = descA?.equivalent35mm ?: 23,
+                                isXiaomiLeica = isLeica
+                            )
                         )
                         showEphemeralBanner(statusText)
                     }
@@ -307,6 +316,7 @@ class MainActivity : Activity(), SensorEventListener {
                 videoRecorder.startAudioMeterMonitor()
             }
         }
+        loadPersistedGalleryAsync()
     }
 
     override fun onPause() {
@@ -346,7 +356,7 @@ class MainActivity : Activity(), SensorEventListener {
             } else {
                 Toast.makeText(
                     this,
-                    "Concede permiso de Cámara para usar las 6 ópticas del Xiaomi 15T Pro",
+                    "Concede permiso de Cámara para activar la grabación dual y controles Pro",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -901,7 +911,7 @@ class MainActivity : Activity(), SensorEventListener {
             setOnClickListener {
                 hapticTick()
                 closeProPanelIfOpen()
-                sheetController.showGallerySheet(bottomSafePx, recentSavedItems)
+                openGallerySheetElevated()
             }
         }
         GlassUiHelpers.applyRoundedGlassShadow(galleryThumbContainer, dp(22).toFloat(), 0f)
@@ -1577,7 +1587,8 @@ class MainActivity : Activity(), SensorEventListener {
                 quality = cameraController.qualityPreset,
                 codecChoice = codecChoice,
                 bitrateMbps = cameraController.manualSettings.bitrateMbps,
-                orientationHintDegrees = (deviceOrientationDegrees - 90 + 360) % 360
+                orientationHintDegrees = (deviceOrientationDegrees - 90 + 360) % 360,
+                filePrefix = cameraController.hardwareProfile?.filePrefix ?: "15TPro"
             )
             uiHandler.post(timerRunnable)
         }
@@ -1589,8 +1600,15 @@ class MainActivity : Activity(), SensorEventListener {
         try { mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK) } catch (_: Throwable) {}
         val z = cameraController.zoomRatioA
         val isFront = cameraController.sessionMode == CameraSessionMode.SINGLE_PRO_FRONT
-        val mm = Xiaomi15TProOptics.estimateEquivalentMm(z, isFront)
-        val ap = Xiaomi15TProOptics.estimateApertureLabel(z, isFront)
+        val profile = cameraController.hardwareProfile
+        val descA = cameraController.getPrimaryLensDescriptor()
+        val mm = Xiaomi15TProOptics.estimateEquivalentMm(z, isFront, descA?.equivalent35mm)
+        val ap = Xiaomi15TProOptics.estimateApertureLabel(
+            zoomRatio = z,
+            isFront = isFront,
+            realAperture = descA?.apertures?.firstOrNull(),
+            isXiaomi15TPro = profile?.isXiaomi15TPro ?: true
+        )
         val ms = cameraController.manualSettings
         val expStr = if (ms.isManualExposure) {
             val shLabel = shutterPresets.firstOrNull { it.second == ms.shutterNs }?.first ?: "1/60"
@@ -1601,25 +1619,75 @@ class MainActivity : Activity(), SensorEventListener {
         val meta = DualGlCompositor.SnapshotMetadata(
             applyLeicaFrame = ms.leicaWatermarkEnabled,
             lensLabel = "${mm}mm  $ap  ${if (compositor.dualActive) "DUAL" else "PRO"}",
-            exposureLabel = expStr
+            exposureLabel = expStr,
+            brandTitle = profile?.watermarkTitle ?: "XIAOMI 15T PRO",
+            badgeText = profile?.watermarkBadge ?: "15T"
         )
         compositor.requestSnapshot(meta) { bmp ->
             if (bmp != null) {
-                val item = videoRecorder.saveSnapshotBitmap(bmp)
+                val item = videoRecorder.saveSnapshotBitmap(bmp, profile?.filePrefix ?: "15TPro")
                 uiHandler.post {
                     if (item != null) {
                         recentSavedItems.add(0, item)
                         refreshGalleryThumbnail()
-                        showEphemeralBanner("Foto Leica guardada")
+                        showEphemeralBanner("Foto guardada")
                     }
                 }
             }
         }
     }
 
+    private fun computeDockClearancePx(): Int {
+        val measuredDock = if (::bottomDockWrapper.isInitialized) bottomDockWrapper.height else 0
+        return maxOf(measuredDock, bottomSafePx + dp(164)) + dp(10)
+    }
+
+    private fun openGallerySheetElevated() {
+        val topClear = topSafePx + dp(58)
+        val dockClear = computeDockClearancePx()
+        thread(isDaemon = true) {
+            val fresh = videoRecorder.queryRecentAppMedia(20)
+            uiHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (fresh.isNotEmpty()) {
+                    mergeSavedMedia(fresh)
+                    refreshGalleryThumbnail()
+                }
+                sheetController.showGallerySheet(topClear, dockClear, recentSavedItems)
+            }
+        }
+    }
+
+    private fun loadPersistedGalleryAsync() {
+        thread(isDaemon = true) {
+            val fresh = videoRecorder.queryRecentAppMedia(20)
+            if (fresh.isNotEmpty()) {
+                uiHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        mergeSavedMedia(fresh)
+                        refreshGalleryThumbnail()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mergeSavedMedia(queried: List<DualVideoRecorder.SavedMediaItem>) {
+        val byUri = linkedMapOf<String, DualVideoRecorder.SavedMediaItem>()
+        for (item in recentSavedItems) byUri[item.uri.toString()] = item
+        for (item in queried) {
+            if (!byUri.containsKey(item.uri.toString())) {
+                byUri[item.uri.toString()] = item
+            }
+        }
+        recentSavedItems.clear()
+        recentSavedItems.addAll(byUri.values.sortedByDescending { it.dateAddedSec }.take(24))
+    }
+
     private fun openSettingsSheet() {
         sheetController.showSettingsBottomSheet(
-            bottomSafePx = bottomSafePx,
+            topClearancePx = topSafePx + dp(58),
+            bottomDockClearancePx = computeDockClearancePx(),
             cb = LiquidBottomSheetController.SettingsCallbacks(
                 getSaveMode = { saveMode },
                 setSaveMode = {
@@ -1735,8 +1803,15 @@ class MainActivity : Activity(), SensorEventListener {
         val activeZoom = if (controlSecondaryZoom) cameraController.zoomRatioB else cameraController.zoomRatioA
         val isFrontTarget = (controlSecondaryZoom && mode == CameraSessionMode.DUAL_BACK_FRONT) ||
             (!controlSecondaryZoom && mode == CameraSessionMode.SINGLE_PRO_FRONT)
-        val mm = Xiaomi15TProOptics.estimateEquivalentMm(activeZoom, isFrontTarget)
-        val ap = Xiaomi15TProOptics.estimateApertureLabel(activeZoom, isFrontTarget)
+        val activeDesc = if (controlSecondaryZoom) cameraController.getSecondaryLensDescriptor() else cameraController.getPrimaryLensDescriptor()
+        val is15TPro = cameraController.hardwareProfile?.isXiaomi15TPro ?: true
+        val mm = Xiaomi15TProOptics.estimateEquivalentMm(activeZoom, isFrontTarget, activeDesc?.equivalent35mm)
+        val ap = Xiaomi15TProOptics.estimateApertureLabel(
+            zoomRatio = activeZoom,
+            isFront = isFrontTarget,
+            realAperture = activeDesc?.apertures?.firstOrNull(),
+            isXiaomi15TPro = is15TPro
+        )
         labelOpticsFocal.text = "${mm}mm $ap"
 
         badgeZoomTarget.visibility = if (isDualMode) View.VISIBLE else View.GONE

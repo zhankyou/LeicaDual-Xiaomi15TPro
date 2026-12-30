@@ -1,25 +1,31 @@
-# LeicaDual 15T Pro v2.0.0 — Liquid Glass Cinema Edition (Xiaomi 15T Pro)
+# LeicaDual 15T Pro v2.1.0 — Xiaomi Leica & Universal Android Dual-Camera
 
-### Correcciones Críticas para Xiaomi 15T Pro (`2506BPN68G` · MediaTek MT6991 · Android 16)
-- **Autoenfoque PDAF Reparado en Cámara Principal (sin borrosidad a 1x)**:
-  - Configurado `TEMPLATE_PREVIEW` con `CONTROL_MODE_AUTO`, `CONTROL_SCENE_MODE_DISABLED` y `CONTROL_AF_MODE_CONTINUOUS_PICTURE` + barrido inicial de convergencia PDAF (`280 ms`) para enfocar al instante sin tener que tocar el zoom.
-  - Eliminado el conflicto AOSP Camera2 entre OIS y EIS simultáneos: ahora `Óptico Puro (OIS)` es el modo por defecto (evita que el EIS luche contra el actuador VCM de enfoque), y `UltraSteady` delega la coordinación OIS+EIS limpiamente al HAL.
-  - **Tap-to-Focus inteligente**: enfoca donde tocas con retícula Leica y retoma automáticamente el enfoque continuo PDAF tras 3.5 s (mantén pulsado para activar bloqueo fijo `AE/AF LOCK`).
-- **Grabación Individual Reparada (`CamA` Trasera y `CamB` Frontal independientes)**:
-  - Resuelto el bug de aliasing de textura `GL_TEXTURE_EXTERNAL_OES` en Android 16 / Arm Immortalis-G925 ANGLE separando dos programas GLSL y dos unidades de textura fijas (`programCamA` → `GL_TEXTURE0`, `programCamB` → `GL_TEXTURE1`) con despacho estricto por cámara (`didUpdateA` / `didUpdateB`).
-  - Negociación concurrente certificada para el par HAL `{0, 1}` mediante `isConcurrentSessionConfigurationSupported` para que el flujo trasero nunca sea desalojado.
-- **Nuevo Modo Triple MP4 Simultáneo (`3 MP4: Todo Junto`)**:
-  - Graba **a la vez** el video compuesto (`Combinado`), la cámara trasera limpia (`TraseraA`) y la cámara frontal/secundaria limpia (`FrontalB`) en `Películas/HyperDualCam`, con audio AAC 48 kHz sincronizado y PTS estrictamente monótono.
-  - Cambia con 1 toque entre **`3 MP4`** (todo junto), **`1 MP4`** (solo combinado) o **`2 MP4`** (solo individuales).
-- **Soporte Multi-Lente ID 5 (`0.6x – 100.0x`) y Par Físico Trasero (`23mm + 114mm 5x`)**:
-  - En modo `Pro Única: Trasera 100x` selecciona automáticamente la cámara lógica `ID 5` del Xiaomi 15T Pro para zoom continuo hasta `100x`.
-  - En `Dual: 2 Lentes Traseros` prioriza los sub-lentes físicos `ID 2 (23mm)` + `ID 4 (114mm 5x)`.
+> **English & Español**
 
-### Rediseño Total de Interfaz: **Liquid Glass Cinema**
-- **Visor 100% despejado por defecto**: Menos del 14% de la pantalla ocupada por controles; histograma, rejilla, horizonte y vúmetro ahora vienen desactivados por defecto (activables desde el panel de Ajustes).
-- **Shader Real de Vidrio Líquido a 60 fps (`OpenGL ES 2.0`)**: Desenfoque gaussiano separable sobre el video en vivo + saturación cromática (`1.75x`), refracción óptica de bisel y borde especular blanco en los paneles flotantes — aplicado **exclusivamente a la vista previa** (los videos MP4 y fotos se graban 100% limpios).
-- **Controles refinados sin emojis ni diálogos de sistema**:
-  - Cápsula superior compacta de 4 botones vectoriales (`Modo`, `Layout`, `Color`, `Ajustes`).
-  - Regla óptica expansible Leica (`0.6x · 1x · 2x · 5x | M`) con retén háptico al arrastrar o pellizcar.
-  - Imán de 4 esquinas para arrastrar el PiP y barra contextual al tocar la miniatura (`A↔B`, forma y tamaño).
-  - Hojas inferiores **Liquid Glass** deslizables para Ajustes, Perfiles Leica en vivo con control de intensidad, Galería rápida e Informe Hardware Camera2.
+---
+
+### English — What's New in `v2.1.0`
+- **Fixed `1.5x–2x` Fast-Forward Playback Bug on Rear Camera MP4s**:
+  - Disabled hardware B-frame timestamp reordering (`MediaFormat.KEY_MAX_B_FRAMES = 0`) on MediaTek `c2.mtk.hevc.encoder` and AVC encoders.
+  - Decoupled video buffer draining onto a dedicated non-blocking thread (independent of `AudioRecord.read()` blocking intervals), anchored both video EGL presentation timestamps and sample-accurate 48 kHz AAC audio to a shared 0-based epoch, and prioritized encoder surfaces ahead of the Liquid Glass preview blur pass so Rear A, Front B, and Combined MP4s play back at rock-solid **`1.00x` real-time speed**.
+- **Fixed Quick Gallery Opening the Wrong File (`MediaPreviewActivity`)**:
+  - Added a built-in pure-SDK Liquid Glass viewer (`MediaPreviewActivity`) that opens the **exact** selected video or photo URI directly (with native video controls, resolution/duration readout, Share, and External Player option), bypassing HyperOS Gallery `ACTION_VIEW` routing quirks.
+  - Hydrates recent recordings and photos directly from `MediaStore` (`Movies/HyperDualCam` & `DCIM/HyperDualCam`) even after reopening the app, and populates full `DATE_ADDED`/`DATE_TAKEN`/`SIZE` metadata on save.
+- **Elevated Liquid Glass Menus Above Shutter & Zoom Dock**:
+  - Settings and Quick Gallery Liquid Glass sheets now float cleanly **above** the bottom dock (`3 MP4` pill, Leica zoom ruler, and shutter bar) with dynamic clearance so no camera controls are ever overlapped.
+- **Universal Android Adaptation (Specialized for Xiaomi Leica)**:
+  - Retains full **Xiaomi 15T Pro / Xiaomi Leica** calibration (`ID 0/1/2/3/4/5`, `0.6x–100x`, Master-Lens, Leica profiles, `15T` EXIF badge) while automatically adapting zoom presets, real lens apertures (`LENS_INFO_AVAILABLE_APERTURES`), filenames, and EXIF photo frame branding to any other Android 10+ Camera2 smartphone.
+
+---
+
+### Español — Novedades en `v2.1.0`
+- **Corregida la reproducción acelerada (`1.5x–2x`) en videos de la cámara principal**:
+  - Desactivado el reordenamiento de B-frames (`MediaFormat.KEY_MAX_B_FRAMES = 0`) en el codificador HEVC/AVC de MediaTek (`MT6991`).
+  - Separado el drenado de video en un hilo dedicado sin bloqueos (desacoplado de las lecturas de `AudioRecord`), sincronización A/V en base `0` compartida entre video EGL y audio AAC 48 kHz, y prioridad de renderizado para las superficies de grabación antes del blur Liquid Glass de vista previa: ahora **Trasera A**, **Frontal B** y **Combinado** se reproducen siempre a velocidad real exacta **`1.00x`**.
+- **Corregida la apertura exacta de videos y fotos (`MediaPreviewActivity`)**:
+  - Nuevo visor nativo integrado que abre **exactamente** el video o foto que seleccionas (con reproductor, duración, resolución, Compartir y Reproductor Externo), evitando que la galería de HyperOS abra la pantalla anterior por error.
+  - Consulta automáticamente tus grabaciones guardadas en `Películas/HyperDualCam` y `DCIM/HyperDualCam` mediante `MediaStore` incluso al reiniciar la app.
+- **Menús Liquid Glass elevados por encima del obturador**:
+  - Tanto el panel de **Ajustes** como la **Galería Rápida** ahora flotan **más arriba**, dejando completamente despejados el obturador, la regla de zoom y el selector `3 MP4`.
+- **Adaptación Universal Android (Especializada en Xiaomi Leica)**:
+  - Mantiene toda la calibración dedicada a **Xiaomi 15T Pro / Xiaomi Leica** mientras adapta automáticamente saltos de zoom, aperturas reales del sensor, nombres de archivo y marca del marco EXIF cuando se usa en otros celulares Android 10+.
