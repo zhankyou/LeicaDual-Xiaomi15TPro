@@ -35,17 +35,19 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.app.Activity
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.ComponentActivity
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.roundToInt
 
-class MainActivity : ComponentActivity(), SensorEventListener {
+class MainActivity : Activity(), SensorEventListener {
+
+    companion object {
+        private const val REQ_CAMERA_AND_AUDIO = 1001
+    }
 
     private lateinit var profiler: CameraHardwareProfiler
     private lateinit var compositor: DualGlCompositor
@@ -132,31 +134,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val camGranted = results[Manifest.permission.CAMERA] == true || hasCameraPermission()
-        if (camGranted) {
-            tryStartCameraPipeline()
-            if (hasAudioPermission()) {
-                videoRecorder.startAudioMeterMonitor()
-            }
-        } else {
-            Toast.makeText(
-                this,
-                "Se requiere permiso de Cámara para usar las ópticas del Xiaomi 15T Pro",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
+    private var cameraPipelineStarted: Boolean = false
+    private var requestedRuntimePermsOnce: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureFullscreenWindow()
 
         profiler = CameraHardwareProfiler(this)
         compositor = DualGlCompositor { bins ->
-            monitorOverlay.updateHistogram(bins)
+            if (::monitorOverlay.isInitialized && !isFinishing && !isDestroyed) {
+                monitorOverlay.updateHistogram(bins)
+            }
         }
         cameraController = DualCamera2Controller(
             context = this,
@@ -164,15 +152,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             compositor = compositor,
             onStatusMessage = { msg ->
                 uiHandler.post {
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
                 }
             },
             onActiveStateChanged = { dualLive, statusText ->
                 uiHandler.post {
-                    monitorOverlay.isDualLive = dualLive
-                    monitorOverlay.statusPillText = statusText
-                    refreshMetadataHud()
-                    refreshAllPills()
+                    if (::monitorOverlay.isInitialized && !isFinishing && !isDestroyed) {
+                        monitorOverlay.isDualLive = dualLive
+                        monitorOverlay.statusPillText = statusText
+                        refreshMetadataHud()
+                        refreshAllPills()
+                    }
                 }
             }
         )
@@ -180,26 +172,32 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             context = this,
             compositor = compositor,
             onAudioLevelDb = { db ->
-                monitorOverlay.audioLevelDb = db
-                monitorOverlay.postInvalidateOnAnimation()
+                if (::monitorOverlay.isInitialized && !isFinishing && !isDestroyed) {
+                    monitorOverlay.audioLevelDb = db
+                    monitorOverlay.postInvalidateOnAnimation()
+                }
             },
             onRecordingSaved = { saved ->
                 uiHandler.post {
-                    recentSavedItems.addAll(0, saved)
-                    updateShutterVisualState(false)
-                    btnGalleryQuick.text = "▶ ${recentSavedItems.size}"
-                    val summary = if (saved.size > 1) {
-                        "Guardados 2 MP4 separados en Películas/HyperDualCam"
-                    } else {
-                        "Guardado: ${saved.first().displayName}"
+                    if (!isFinishing && !isDestroyed) {
+                        recentSavedItems.addAll(0, saved)
+                        updateShutterVisualState(false)
+                        btnGalleryQuick.text = "▶ ${recentSavedItems.size}"
+                        val summary = if (saved.size > 1) {
+                            "Guardados 2 MP4 separados en Películas/HyperDualCam"
+                        } else {
+                            "Guardado: ${saved.first().displayName}"
+                        }
+                        Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
                     }
-                    Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
                 }
             },
             onRecorderError = { err ->
                 uiHandler.post {
-                    updateShutterVisualState(false)
-                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    if (!isFinishing && !isDestroyed) {
+                        updateShutterVisualState(false)
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         )
@@ -208,17 +206,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gravitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
-        mediaActionSound = MediaActionSound().apply {
-            load(MediaActionSound.SHUTTER_CLICK)
-            load(MediaActionSound.START_VIDEO_RECORDING)
-            load(MediaActionSound.STOP_VIDEO_RECORDING)
+        try {
+            mediaActionSound = MediaActionSound().apply {
+                load(MediaActionSound.SHUTTER_CLICK)
+                load(MediaActionSound.START_VIDEO_RECORDING)
+                load(MediaActionSound.STOP_VIDEO_RECORDING)
+            }
+        } catch (_: Throwable) {
+            mediaActionSound = null
         }
 
+        // Build and attach view hierarchy FIRST before touching WindowInsetsController on HyperOS
         buildCinemaUi()
         setupPreviewTouchGestures()
+        window.decorView.post { configureFullscreenWindow() }
 
         compositor.start {
             uiHandler.post {
+                if (isFinishing || isDestroyed) return@post
                 glReady = true
                 if (surfaceAvailable) {
                     val st = previewTextureView.surfaceTexture
@@ -237,9 +242,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
-        configureFullscreenWindow()
-        gravitySensor?.let {
-            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        window.decorView.post { configureFullscreenWindow() }
+        try {
+            gravitySensor?.let {
+                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            }
+        } catch (_: Throwable) {
         }
         if (glReady && hasCameraPermission()) {
             tryStartCameraPipeline()
@@ -250,64 +258,99 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     override fun onPause() {
-        sensorManager?.unregisterListener(this)
+        try {
+            sensorManager?.unregisterListener(this)
+        } catch (_: Throwable) {
+        }
         if (videoRecorder.isRecording) {
             videoRecorder.stopRecording()
             updateShutterVisualState(false)
         }
         videoRecorder.stopAudioMeterMonitor()
+        cameraPipelineStarted = false
         cameraController.stop()
         super.onPause()
     }
 
     override fun onDestroy() {
         videoRecorder.stopAudioMeterMonitor()
+        cameraPipelineStarted = false
         cameraController.stop()
         compositor.release()
-        mediaActionSound?.release()
+        try { mediaActionSound?.release() } catch (_: Throwable) {}
         super.onDestroy()
     }
 
-    private fun configureFullscreenWindow() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.let { ctrl ->
-                ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                ctrl.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA_AND_AUDIO) {
+            if (hasCameraPermission()) {
+                tryStartCameraPipeline()
+                if (hasAudioPermission()) {
+                    videoRecorder.startAudioMeterMonitor()
+                }
+            } else {
+                Toast.makeText(
+                    this,
+                    "Concede permiso de Cámara para activar las ópticas del Xiaomi 15T Pro",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                )
+        }
+    }
+
+    private fun configureFullscreenWindow() {
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.let { ctrl ->
+                    ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    ctrl.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    )
+            }
+        } catch (_: Throwable) {
         }
     }
 
     private fun ensurePermissionsAndStart() {
-        if (hasCameraPermission() && hasAudioPermission()) {
+        if (hasCameraPermission()) {
             tryStartCameraPipeline()
-            videoRecorder.startAudioMeterMonitor()
-        } else {
-            permissionLauncher.launch(
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            if (hasAudioPermission()) {
+                videoRecorder.startAudioMeterMonitor()
+            } else if (!requestedRuntimePermsOnce) {
+                requestedRuntimePermsOnce = true
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_CAMERA_AND_AUDIO)
+            }
+        } else if (!requestedRuntimePermsOnce) {
+            requestedRuntimePermsOnce = true
+            requestPermissions(
+                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO),
+                REQ_CAMERA_AND_AUDIO
             )
         }
     }
 
     private fun hasCameraPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun hasAudioPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun tryStartCameraPipeline() {
-        if (!glReady || !hasCameraPermission()) return
+        if (!glReady || !hasCameraPermission() || cameraPipelineStarted) return
+        cameraPipelineStarted = true
         cameraController.start()
         cameraController.configureSession(
             mode = cameraController.sessionMode,
@@ -898,11 +941,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun toggleVideoRecording() {
         hapticTick()
         if (videoRecorder.isRecording) {
-            mediaActionSound?.play(MediaActionSound.STOP_VIDEO_RECORDING)
+            try { mediaActionSound?.play(MediaActionSound.STOP_VIDEO_RECORDING) } catch (_: Throwable) {}
             videoRecorder.stopRecording()
             updateShutterVisualState(false)
         } else {
-            mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING)
+            try { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) } catch (_: Throwable) {}
             recordingStartMs = System.currentTimeMillis()
             monitorOverlay.recordingElapsedSec = 0
             updateShutterVisualState(true)
@@ -941,7 +984,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun captureStillPhoto() {
         hapticTick()
-        mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK)
+        try { mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK) } catch (_: Throwable) {}
         val z = cameraController.zoomRatioA
         val isFront = cameraController.sessionMode == CameraSessionMode.SINGLE_PRO_FRONT
         val mm = Xiaomi15TProOptics.estimateEquivalentMm(z, isFront)

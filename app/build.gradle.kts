@@ -21,8 +21,8 @@ android {
         applicationId = "com.hyperdualcam.xiaomi15tpro"
         minSdk = 29
         targetSdk = 35
-        versionCode = 100
-        versionName = "1.0.0-15TPro"
+        versionCode = 101
+        versionName = "1.0.1-15TPro"
     }
 
     signingConfigs {
@@ -42,7 +42,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
-            isShrinkResources = true
+            isShrinkResources = false
             signingConfig = if (keystorePropsFile.exists()) {
                 signingConfigs.getByName("release")
             } else {
@@ -75,7 +75,7 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.activity:activity-ktx:1.9.2")
+    // Pure Android SDK (API 29-35) + Kotlin stdlib only:
+    // Zero AndroidX Startup / ProfileInstaller ContentProviders that can crash under R8!
     testImplementation("junit:junit:4.13.2")
 }

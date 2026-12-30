@@ -1,1 +1,3 @@
+-dontobfuscate
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 -keep class com.hyperdualcam.xiaomi15tpro.** { *; }

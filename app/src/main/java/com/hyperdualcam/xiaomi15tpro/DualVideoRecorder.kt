@@ -83,6 +83,9 @@ class DualVideoRecorder(
             muxer = m
         }
 
+        var actualWidth: Int = width
+        var actualHeight: Int = height
+
         private fun createVideoEncoderWithFallback(
             w: Int,
             h: Int,
@@ -90,26 +93,33 @@ class DualVideoRecorder(
             bitrate: Int,
             mime: String
         ): Pair<MediaCodec, MediaFormat> {
+            data class EncCandidate(val mime: String, val w: Int, val h: Int, val bitrate: Int, val fps: Int)
             val candidates = listOf(
-                Triple(mime, bitrate, fps),
-                Triple(MediaFormat.MIMETYPE_VIDEO_AVC, bitrate.coerceAtMost(35_000_000), 30)
+                EncCandidate(mime, w, h, bitrate, fps),
+                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, w, h, bitrate.coerceAtMost(35_000_000), 30),
+                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, 1080, 1920, 24_000_000, 30),
+                EncCandidate(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 1280, 12_000_000, 30)
             )
             var lastErr: Throwable? = null
-            for ((candMime, candBitrate, candFps) in candidates) {
+            for (cand in candidates) {
+                var codec: MediaCodec? = null
                 try {
-                    val format = MediaFormat.createVideoFormat(candMime, w, h).apply {
+                    val format = MediaFormat.createVideoFormat(cand.mime, cand.w, cand.h).apply {
                         setInteger(
                             MediaFormat.KEY_COLOR_FORMAT,
                             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                         )
-                        setInteger(MediaFormat.KEY_BIT_RATE, candBitrate)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, candFps)
+                        setInteger(MediaFormat.KEY_BIT_RATE, cand.bitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, cand.fps)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                     }
-                    val codec = MediaCodec.createEncoderByType(candMime)
+                    codec = MediaCodec.createEncoderByType(cand.mime)
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    actualWidth = cand.w
+                    actualHeight = cand.h
                     return codec to format
                 } catch (t: Throwable) {
+                    try { codec?.release() } catch (_: Throwable) {}
                     lastErr = t
                 }
             }
@@ -316,10 +326,9 @@ class DualVideoRecorder(
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val cacheDir = File(context.cacheDir, "recordings").apply { mkdirs() }
 
-        // Ensure 16-pixel alignment for hardware H.264/H.265 encoders
         val separateDual = saveMode == RecordSaveMode.SEPARATE_DUAL_MP4
-        val encW = ((if (separateDual) minOf(quality.width, 1080) else quality.width) / 16) * 16
-        val encH = ((if (separateDual) minOf(quality.height, 1920) else quality.height) / 16) * 16
+        val encW = if (separateDual) minOf(quality.width, 1080) else quality.width
+        val encH = if (separateDual) minOf(quality.height, 1920) else quality.height
         val fps = if (separateDual) 30 else quality.fps
         val bitrateBps = (if (separateDual) bitrateMbps.coerceAtMost(35) else bitrateMbps) * 1_000_000
 
@@ -357,8 +366,8 @@ class DualVideoRecorder(
                     compositor.attachSeparateRecorderSurfaces(
                         pipeA.inputSurface!!,
                         pipeB.inputSurface!!,
-                        encW,
-                        encH
+                        pipeA.actualWidth,
+                        pipeA.actualHeight
                     ) {}
                 } else {
                     val pipe = StreamEncoderPipe(
@@ -374,7 +383,11 @@ class DualVideoRecorder(
                     )
                     pipe.prepare()
                     pipes.add(pipe)
-                    compositor.attachCombinedRecorderSurface(pipe.inputSurface!!, encW, encH) {}
+                    compositor.attachCombinedRecorderSurface(
+                        pipe.inputSurface!!,
+                        pipe.actualWidth,
+                        pipe.actualHeight
+                    ) {}
                 }
 
                 val sampleRate = 48000

@@ -642,6 +642,7 @@ class DualCamera2Controller(
                     )
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !compositor.dualActive &&
                     desc?.supportsPreviewStabilization == true
                 ) {
                     builder.set(

@@ -35,7 +35,7 @@ class DualGlCompositor(
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
 
-        private const val VERTEX_SHADER = """
+        private val VERTEX_SHADER = """
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
             varying vec2 vRawUv;
@@ -43,10 +43,24 @@ class DualGlCompositor(
                 gl_Position = aPosition;
                 vRawUv = aTexCoord;
             }
-        """
+        """.trimIndent()
+
+        private val FALLBACK_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vRawUv;
+            uniform samplerExternalOES uTexture;
+            uniform mat4 uTexMatrix;
+            uniform vec2 uCropScale;
+            void main() {
+                vec2 centeredUv = (vRawUv - vec2(0.5)) * uCropScale + vec2(0.5);
+                vec2 sampledUv = (uTexMatrix * vec4(centeredUv, 0.0, 1.0)).xy;
+                gl_FragColor = texture2D(uTexture, sampledUv);
+            }
+        """.trimIndent()
 
         // Compatible with Arm Immortalis-G925 / Mali and Adreno GPUs
-        private const val FRAGMENT_SHADER = """
+        private val FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             varying vec2 vRawUv;
@@ -167,7 +181,7 @@ class DualGlCompositor(
                 color = mix(color, borderColor, borderMix);
                 gl_FragColor = vec4(color, 1.0);
             }
-        """
+        """.trimIndent()
     }
 
     private var glThread: HandlerThread? = null
@@ -176,8 +190,10 @@ class DualGlCompositor(
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
+    private var dummyPbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var previewWindowSurface: Surface? = null
     private var previewWidth: Int = 1080
     private var previewHeight: Int = 1920
 
@@ -287,18 +303,27 @@ class DualGlCompositor(
 
     fun attachPreviewSurface(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
         glHandler?.post {
+            makeDummyCurrent()
             releaseEglSurface(previewEglSurface)
+            previewEglSurface = EGL14.EGL_NO_SURFACE
+            previewWindowSurface?.release()
+            previewWindowSurface = null
+
             previewWidth = width.coerceAtLeast(2)
             previewHeight = height.coerceAtLeast(2)
-            val surface = Surface(surfaceTexture)
-            previewEglSurface = EGL14.eglCreateWindowSurface(
-                eglDisplay,
-                eglConfig,
-                surface,
-                intArrayOf(EGL14.EGL_NONE),
-                0
-            )
-            renderAllTargets()
+            try {
+                val surface = Surface(surfaceTexture)
+                previewWindowSurface = surface
+                previewEglSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay,
+                    eglConfig,
+                    surface,
+                    intArrayOf(EGL14.EGL_NONE),
+                    0
+                )
+                renderAllTargets()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -311,13 +336,17 @@ class DualGlCompositor(
 
     fun detachPreviewSurface() {
         glHandler?.post {
+            makeDummyCurrent()
             releaseEglSurface(previewEglSurface)
             previewEglSurface = EGL14.EGL_NO_SURFACE
+            previewWindowSurface?.release()
+            previewWindowSurface = null
         }
     }
 
     fun attachCombinedRecorderSurface(inputSurface: Surface, width: Int, height: Int, onAttached: () -> Unit) {
         glHandler?.post {
+            makeDummyCurrent()
             releaseEglSurface(combinedRecSurface)
             recWidth = width
             recHeight = height
@@ -340,6 +369,7 @@ class DualGlCompositor(
         onAttached: () -> Unit
     ) {
         glHandler?.post {
+            makeDummyCurrent()
             releaseEglSurface(separateRecASurface)
             releaseEglSurface(separateRecBSurface)
             recWidth = width
@@ -364,6 +394,7 @@ class DualGlCompositor(
 
     fun detachRecorderSurfaces(onDetached: (() -> Unit)? = null) {
         glHandler?.post {
+            makeDummyCurrent()
             releaseEglSurface(combinedRecSurface)
             releaseEglSurface(separateRecASurface)
             releaseEglSurface(separateRecBSurface)
@@ -383,9 +414,19 @@ class DualGlCompositor(
     fun release() {
         val handler = glHandler ?: return
         handler.post {
-            detachRecorderSurfaces()
+            makeDummyCurrent()
+            releaseEglSurface(combinedRecSurface)
+            releaseEglSurface(separateRecASurface)
+            releaseEglSurface(separateRecBSurface)
+            combinedRecSurface = EGL14.EGL_NO_SURFACE
+            separateRecASurface = EGL14.EGL_NO_SURFACE
+            separateRecBSurface = EGL14.EGL_NO_SURFACE
+
             releaseEglSurface(previewEglSurface)
             previewEglSurface = EGL14.EGL_NO_SURFACE
+            previewWindowSurface?.release()
+            previewWindowSurface = null
+
             camASurface?.release()
             camBSurface?.release()
             camASurfaceTexture?.release()
@@ -395,6 +436,8 @@ class DualGlCompositor(
             GLES20.glDeleteTextures(2, texArr, 0)
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                releaseEglSurface(dummyPbufferSurface)
+                dummyPbufferSurface = EGL14.EGL_NO_SURFACE
                 if (eglContext !== EGL14.EGL_NO_CONTEXT) {
                     EGL14.eglDestroyContext(eglDisplay, eglContext)
                 }
@@ -407,12 +450,21 @@ class DualGlCompositor(
         glHandler = null
     }
 
+    private fun makeDummyCurrent() {
+        if (eglDisplay !== EGL14.EGL_NO_DISPLAY &&
+            eglContext !== EGL14.EGL_NO_CONTEXT &&
+            dummyPbufferSurface !== EGL14.EGL_NO_SURFACE
+        ) {
+            EGL14.eglMakeCurrent(eglDisplay, dummyPbufferSurface, dummyPbufferSurface, eglContext)
+        }
+    }
+
     private fun initEgl() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
         EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
 
-        val attribList = intArrayOf(
+        val recordableAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -423,7 +475,17 @@ class DualGlCompositor(
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        EGL14.eglChooseConfig(eglDisplay, recordableAttribs, 0, configs, 0, 1, numConfigs, 0)
+        if (numConfigs[0] <= 0 || configs[0] == null) {
+            val fallbackAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_NONE
+            )
+            EGL14.eglChooseConfig(eglDisplay, fallbackAttribs, 0, configs, 0, 1, numConfigs, 0)
+        }
         eglConfig = configs[0]
 
         val ctxAttribs = intArrayOf(
@@ -433,8 +495,8 @@ class DualGlCompositor(
         eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
 
         val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 4, EGL14.EGL_HEIGHT, 4, EGL14.EGL_NONE)
-        val dummySurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-        EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+        dummyPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, dummyPbufferSurface, dummyPbufferSurface, eglContext)
     }
 
     private fun initGlResources() {
@@ -461,11 +523,24 @@ class DualGlCompositor(
             .apply { put(texCoords); position(0) }
 
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        var fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        if (fs == 0) {
+            fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FALLBACK_FRAGMENT_SHADER)
+        }
         programId = GLES20.glCreateProgram()
         GLES20.glAttachShader(programId, vs)
         GLES20.glAttachShader(programId, fs)
         GLES20.glLinkProgram(programId)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(programId, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            GLES20.glDeleteProgram(programId)
+            val fallbackFs = compileShader(GLES20.GL_FRAGMENT_SHADER, FALLBACK_FRAGMENT_SHADER)
+            programId = GLES20.glCreateProgram()
+            GLES20.glAttachShader(programId, vs)
+            GLES20.glAttachShader(programId, fallbackFs)
+            GLES20.glLinkProgram(programId)
+        }
 
         aPositionLoc = GLES20.glGetAttribLocation(programId, "aPosition")
         aTexCoordLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
@@ -857,8 +932,15 @@ class DualGlCompositor(
 
     private fun compileShader(type: Int, source: String): Int {
         val shader = GLES20.glCreateShader(type)
+        if (shader == 0) return 0
         GLES20.glShaderSource(shader, source)
         GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            GLES20.glDeleteShader(shader)
+            return 0
+        }
         return shader
     }
 }
