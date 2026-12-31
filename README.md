@@ -1,4 +1,4 @@
-# LeicaDual 15T Pro (`HyperDualCam` v3.1) — Dual-Camera, RAW DNG, 8K/4K120 & Pro Cinema App
+# LeicaDual 15T Pro (`HyperDualCam` v3.2) — Dual-Camera, Voice Isolation, RAW DNG, 8K/4K120 & Pro Cinema App
 
 > **[English](#english) · [Español](#español)**
 >
@@ -17,9 +17,10 @@
 
 **LeicaDual 15T Pro** unlocks **simultaneous dual-camera video recording**, **triple-file (`3 VID`) recording**, **high-bitrate Master & WebM VP9 containers**, **true 14-bit `RAW (.dng)` photography**, **up to `8K30` & `4K120` video**, **11 live GPU filters (Leica + Normal)**, **real-time Beauty Mode**, and **Super Moon (`10x–100x`)** inside a 60 fps **Liquid Glass Cinema** interface.
 
-### Core Capabilities (`v3.1.0`)
+### Core Capabilities (`v3.2.0`)
 
-1. **Simultaneous Dual-Camera, Vertical Front Lock & Free-Floating PiP (`Camera2` + `OpenGL ES 2.0`)**
+1. **Simultaneous Dual-Camera, Vertical Front Lock, Hybrid Voice Isolation & Free-Floating PiP (`Camera2` + `OpenGL ES 2.0`)**
+   - **Hybrid External Noise Reduction & Main Voice Isolation (`OFF · NR+ · VOZ`)**: Combines native hardware `NoiseSuppressor` + `AGC` + `AEC` + API 29+ directional microphone beamforming with a real-time 48 kHz 512-point STFT Wiener voice-isolation DSP engine on the device itself.
    - **Dual Rear + Front (`B+F`)**: Certified HAL concurrent streaming (`{0, 1}` on Xiaomi 15T Pro) with isolated GLSL texture units (`GL_TEXTURE0` Rear A, `GL_TEXTURE1` Front B) and clean automatic fallback to Single Pro on non-concurrent devices.
    - **Vertical Front Camera Lock (Horizontal Left/Right)**: Rotating the phone horizontally left or right keeps the **Front PiP** visually vertical (`1:1.38`) and records **`Frontal B`** & **`Pro Única: Frontal`** in true upright **`9:16` vertical** via GPU counter-rotation without distortion.
    - **Dual Rear Lenses (`2×R`)**: Simultaneous dual physical rear lenses (`23mm Main + 114mm 5x Telephoto`) where exposed by the HAL.
@@ -71,9 +72,10 @@
 
 Está **especializada y calibrada para celulares Xiaomi con Leica** (referencia: **Xiaomi 15T Pro** · MT6991 · HyperOS 3 · Android 16) y **se adapta automáticamente a otros smartphones Android 10+** leyendo sus características Camera2 reales.
 
-### Funciones Principales (`v3.1.0`)
+### Funciones Principales (`v3.2.0`)
 
-1. **Grabación Dual Simultánea, Frontal Siempre Vertical y PiP 100% Libre**
+1. **Grabación Dual Simultánea, Aislamiento de Voz Principal, Frontal Siempre Vertical y PiP 100% Libre**
+   - **Reducción de ruido externo y voz principal (`OFF · NR+ · VOZ`)**: combina `NoiseSuppressor` + `AGC` + `AEC` + beamforming direccional nativo API 29+ con procesamiento espectral STFT Wiener en tiempo real (48 kHz) en el propio equipo.
    - **Dual Trasera + Frontal (`B+F`)** sobre el par concurrente certificado del HAL con fallback limpio a Pro Única en equipos sin concurrencia y **Dual 2 Lentes Traseros (`2×R`)**.
    - **Cámara frontal siempre vertical al girar en horizontal (izquierda o derecha)**: mantiene el PiP frontal vertical y graba **`Frontal B`** y **`Pro Única: Frontal`** en **vertical derecho `9:16`** mediante contrarrotación GPU sin distorsión.
    - **Compatibilidad universal Android 10–16**: zoom `SCALER_CROP_REGION` en API 29, `AudioRecord` sin conflictos (Samsung/Motorola), `SESSION_HIGH_SPEED` para 120fps, umbrales dinámicos de sub-lentes (`2x/3x/5x/10x`), fotos HD JPEG nativas y controles adaptados a capacidades reales del sensor.

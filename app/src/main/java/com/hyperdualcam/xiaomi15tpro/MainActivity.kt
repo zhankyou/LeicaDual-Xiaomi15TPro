@@ -18,6 +18,7 @@ import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.media.MediaActionSound
 import android.media.MediaMetadataRetriever
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -128,6 +129,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var saveMode: RecordSaveMode = RecordSaveMode.ALL_THREE_MP4
     private var outputFormat: VideoOutputFormat = VideoOutputFormat.MP4_STANDARD
     private var codecChoice: VideoCodecChoice = VideoCodecChoice.HEVC_H265
+    private var audioNoiseMode: AudioNoiseReductionMode = AudioNoiseReductionMode.HYBRID_VOICE
     private var controlSecondaryZoom: Boolean = false
     private var proPanelVisible: Boolean = false
     private var glReady: Boolean = false
@@ -1671,7 +1673,8 @@ class MainActivity : Activity(), SensorEventListener {
                 orientationHintDegrees = (deviceOrientationDegrees - 90 + 360) % 360,
                 filePrefix = cameraController.hardwareProfile?.filePrefix ?: "15TPro",
                 isCamAFront = compositor.camAIsFront,
-                isCamBFront = compositor.camBIsFront
+                isCamBFront = compositor.camBIsFront,
+                audioNoiseMode = audioNoiseMode
             )
             uiHandler.post(timerRunnable)
         }
@@ -1895,6 +1898,12 @@ class MainActivity : Activity(), SensorEventListener {
                     cameraController.setStabilization(stab)
                     showEphemeralBanner("Estabilización: ${stab.label}")
                 },
+                getAudioNoiseMode = { audioNoiseMode },
+                setAudioNoiseMode = { mode ->
+                    audioNoiseMode = mode
+                    refreshTopAndBottomUi()
+                    showEphemeralBanner("Audio: ${mode.label}")
+                },
                 getManual = { cameraController.manualSettings },
                 updateManual = { next, reopen ->
                     cameraController.updateManualSettings(next, requiresReopen = reopen)
@@ -1929,7 +1938,8 @@ class MainActivity : Activity(), SensorEventListener {
                         supports8k = desc?.supports8kVideo ?: false,
                         supports4k120 = desc?.supports4k120 ?: false,
                         supportsHighSpeed120 = desc?.supportsHighSpeed120 ?: false,
-                        supportsTorch = (desc?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK) == CameraCharacteristics.LENS_FACING_BACK
+                        supportsTorch = (desc?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK) == CameraCharacteristics.LENS_FACING_BACK,
+                        supportsNativeNoiseSuppressor = try { NoiseSuppressor.isAvailable() } catch (_: Throwable) { false }
                     )
                 },
                 getHwReport = {
@@ -1937,7 +1947,7 @@ class MainActivity : Activity(), SensorEventListener {
                     val base = profiler.formatDiagnosticReport(profile)
                     val hsState = if (cameraController.activeIsHighSpeed) "High-Speed (${cameraController.activeAchievedFps}fps)" else "Regular (${cameraController.activeAchievedFps}fps)"
                     val dualState = if (cameraController.isDualHardwareSupported) "Disponible" else "No soportado (Modo Único)"
-                    "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Sesión activa: $hsState · Dual: $dualState\n• Formato activo: ${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
+                    "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Sesión activa: $hsState · Dual: $dualState\n• Audio activo: ${audioNoiseMode.label} (${audioNoiseMode.shortBadge})\n• Formato activo: ${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
                 }
             )
         )
@@ -1988,13 +1998,14 @@ class MainActivity : Activity(), SensorEventListener {
         btnSnapPhotoIcon.showAccentDot = ms.rawDngEnabled
         btnSnapPhotoIcon.invalidate()
 
-        // Micro-context row: always visible showing Save Mode + Format + Resolution cleanly
+        // Micro-context row: always visible showing Save Mode + Format + Resolution + Audio Voice NR cleanly
         btnSaveModePill.visibility = View.VISIBLE
+        val audioTag = if (audioNoiseMode != AudioNoiseReductionMode.OFF) " · ${audioNoiseMode.shortBadge}" else ""
         labelSaveMode.text = if (isDualMode) {
-            "${saveMode.shortLabel} · ${outputFormat.shortBadge} · ${cameraController.qualityPreset.shortBadge}"
+            "${saveMode.shortLabel} · ${outputFormat.shortBadge} · ${cameraController.qualityPreset.shortBadge}$audioTag"
         } else {
             val rawTxt = if (ms.rawDngEnabled) " · RAW" else ""
-            "${cameraController.qualityPreset.shortBadge} · ${outputFormat.shortBadge}$rawTxt"
+            "${cameraController.qualityPreset.shortBadge} · ${outputFormat.shortBadge}$rawTxt$audioTag"
         }
         (dotSaveMode.background as? GradientDrawable)?.setColor(
             when (outputFormat) {

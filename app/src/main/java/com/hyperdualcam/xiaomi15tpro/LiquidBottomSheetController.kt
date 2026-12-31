@@ -544,6 +544,8 @@ class LiquidBottomSheetController(
         val setBitrate: (Int) -> Unit,
         val getStabilization: () -> StabilizationMode,
         val setStabilization: (StabilizationMode) -> Unit,
+        val getAudioNoiseMode: () -> AudioNoiseReductionMode,
+        val setAudioNoiseMode: (AudioNoiseReductionMode) -> Unit,
         val getManual: () -> ManualProSettings,
         val updateManual: (ManualProSettings, Boolean) -> Unit,
         val getMonitors: () -> MonitorToggleState,
@@ -558,7 +560,8 @@ class LiquidBottomSheetController(
         val supports8k: Boolean = true,
         val supports4k120: Boolean = true,
         val supportsHighSpeed120: Boolean = false,
-        val supportsTorch: Boolean = true
+        val supportsTorch: Boolean = true,
+        val supportsNativeNoiseSuppressor: Boolean = false
     )
 
     data class MonitorToggleState(
@@ -764,6 +767,30 @@ class LiquidBottomSheetController(
             selected = cb.getStabilization,
             onPick = cb.setStabilization
         )
+
+        // Section 4b: Audio External Noise Reduction & Main Voice Isolation (Native HW DSP + On-Device STFT)
+        sectionTitle("Audio: Reducción de Ruido y Voz Principal")
+        val hwAudioTag = if (caps.supportsNativeNoiseSuppressor) "DSP Nativo + STFT" else "Procesador STFT en equipo"
+        val audioDetail = TextView(context).apply {
+            text = "${cb.getAudioNoiseMode().detail} ($hwAudioTag)"
+            textSize = 10.2f
+            setTextColor(GlassTokens.OPTICAL_GOLD)
+            setPadding(dp(2), 0, 0, dp(4))
+        }
+        addSegmentedBar(
+            items = listOf(
+                AudioNoiseReductionMode.OFF to "Natural OFF",
+                AudioNoiseReductionMode.HYBRID_VOICE to "Ruido Híbrido",
+                AudioNoiseReductionMode.MAX_VOICE_ISOLATION to "Aislar Voz"
+            ),
+            selected = cb.getAudioNoiseMode,
+            onPick = {
+                cb.setAudioNoiseMode(it)
+                audioDetail.text = "${it.detail} ($hwAudioTag)"
+            },
+            goldActive = true
+        )
+        col.addView(audioDetail)
 
         // Section 5: Codec & Bitrate (up to 200 Mbps Master!)
         sectionTitle("Códec MP4 y Bitrate")

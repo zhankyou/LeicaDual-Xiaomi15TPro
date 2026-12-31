@@ -31,7 +31,7 @@ class HyperDualApp : Application() {
                 val sw = StringWriter()
                 throwable.printStackTrace(PrintWriter(sw))
                 val fullTrace = buildString {
-                    appendLine("LeicaDual 15T Pro v3.1.0 — Diagnóstico de Error")
+                    appendLine("LeicaDual 15T Pro v3.2.0 — Diagnóstico de Error")
                     appendLine(OriginProvenanceSeal.diagnosticTag())
                     appendLine("Dispositivo: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
                     appendLine("Hilo: ${thread.name}")

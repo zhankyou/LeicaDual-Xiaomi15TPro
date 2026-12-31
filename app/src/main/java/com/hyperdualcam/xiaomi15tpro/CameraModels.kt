@@ -95,6 +95,28 @@ enum class StabilizationMode(val label: String, val shortBadge: String) {
     OFF("Desactivada (Trípode)", "OFF")
 }
 
+enum class AudioNoiseReductionMode(
+    val label: String,
+    val shortBadge: String,
+    val detail: String
+) {
+    OFF(
+        "Natural (OFF)",
+        "RAW",
+        "Audio ambiente completo sin filtro (ideal para música o conciertos)"
+    ),
+    HYBRID_VOICE(
+        "Ruido Híbrido",
+        "NR+",
+        "DSP nativo del teléfono + supresión espectral suave de viento y calle"
+    ),
+    MAX_VOICE_ISOLATION(
+        "Aislar Voz",
+        "VOZ",
+        "Beamforming nativo + filtro STFT Wiener + enfoque en voz principal"
+    )
+}
+
 enum class VideoQualityPreset(
     val label: String,
     val shortBadge: String,

@@ -8,6 +8,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.DynamicRangeProfiles
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -382,6 +385,10 @@ class CameraHardwareProfiler(private val context: Context) {
         sb.appendLine("Dual B+F: ID ${profile.concurrentBackCamera?.cameraId} + ID ${profile.primaryFrontCamera?.cameraId}")
         sb.appendLine("Pro Máx Zoom: ID ${profile.proUltraZoomBackCamera?.cameraId} (${"%.0f".format(profile.proUltraZoomBackCamera?.maxZoom ?: 10f)}x)")
         sb.appendLine("Frontal Vertical Auto: Activo (9:16 incluso en horizontal izq/der)")
+        val hwNs = try { NoiseSuppressor.isAvailable() } catch (_: Throwable) { false }
+        val hwAgc = try { AutomaticGainControl.isAvailable() } catch (_: Throwable) { false }
+        val hwAec = try { AcousticEchoCanceler.isAvailable() } catch (_: Throwable) { false }
+        sb.appendLine("Audio DSP Nativo: NoiseSuppressor:${if (hwNs) "SÍ" else "No"} · AGC:${if (hwAgc) "SÍ" else "No"} · EchoCancel:${if (hwAec) "SÍ" else "No"} · Beamforming:API29+ · STFT DSP:SÍ")
         sb.appendLine("")
         sb.appendLine("Ópticas Detectadas (${profile.lenses.size}):")
         profile.lenses.forEach { l ->

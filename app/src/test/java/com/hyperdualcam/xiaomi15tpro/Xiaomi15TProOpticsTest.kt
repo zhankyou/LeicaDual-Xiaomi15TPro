@@ -120,4 +120,66 @@ class Xiaomi15TProOpticsTest {
             OriginProvenanceSeal.computeSha256Hex(reconstructed)
         )
     }
+
+    @Test
+    fun verifyVoiceIsolationDspAttenuatesExternalNoiseAndPreservesMainVoice() {
+        val sampleRate = 48000
+        val totalSamples = sampleRate // 1.0 second total
+
+        // Helper RMS calculation on steady-state tail
+        fun rmsRange(buf: ShortArray, from: Int, to: Int): Double {
+            var sum = 0.0
+            for (i in from until to) {
+                val v = buf[i].toDouble() / 32768.0
+                sum += v * v
+            }
+            return kotlin.math.sqrt(sum / (to - from))
+        }
+
+        // Deterministic pseudo-random stationary street/wind noise + 55 Hz low-frequency rumble
+        val noiseOnly = ShortArray(totalSamples)
+        var seed = 1234567L
+        for (i in 0 until totalSamples) {
+            seed = (seed * 1103515245L + 12345L) and 0x7FFFFFFFL
+            val white = ((seed.toDouble() / 0x7FFFFFFFL.toDouble()) * 2.0 - 1.0) * 0.08
+            val rumble = kotlin.math.sin(2.0 * Math.PI * 55.0 * i / sampleRate) * 0.15
+            noiseOnly[i] = ((white + rumble) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+        }
+
+        // 1. OFF mode must be exact pass-through
+        val offCopy = noiseOnly.copyOf()
+        val offProc = VoiceIsolationAudioProcessor(sampleRate, AudioNoiseReductionMode.OFF)
+        offProc.processShortArrayInPlace(offCopy)
+        assertEquals(noiseOnly[5000], offCopy[5000])
+
+        // 2. MAX_VOICE_ISOLATION on pure external rumble + street noise must suppress noise heavily (> 12 dB)
+        val rawNoiseRms = rmsRange(noiseOnly, 12000, totalSamples)
+        val cleanedNoise = noiseOnly.copyOf()
+        val maxProc = VoiceIsolationAudioProcessor(sampleRate, AudioNoiseReductionMode.MAX_VOICE_ISOLATION)
+        maxProc.processShortArrayInPlace(cleanedNoise)
+        val cleanedNoiseRms = rmsRange(cleanedNoise, 12000, totalSamples)
+        val attenuationDb = 20.0 * kotlin.math.log10(rawNoiseRms / cleanedNoiseRms.coerceAtLeast(1e-7))
+        assertTrue("Expected > 12 dB external noise attenuation, got $attenuationDb dB", attenuationDb > 12.0)
+
+        // 3. Main voice (first 0.35s ambient noise calibration, then 0.65s strong vocal formants 350Hz+1100Hz + noise)
+        val mixed = ShortArray(totalSamples)
+        for (i in 0 until totalSamples) {
+            val n = noiseOnly[i].toDouble() / 32768.0
+            val voice = if (i >= 16000) {
+                (kotlin.math.sin(2.0 * Math.PI * 350.0 * i / sampleRate) * 0.35 +
+                    kotlin.math.sin(2.0 * Math.PI * 1100.0 * i / sampleRate) * 0.20)
+            } else {
+                0.0
+            }
+            mixed[i] = ((n + voice) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        val procVoice = VoiceIsolationAudioProcessor(sampleRate, AudioNoiseReductionMode.MAX_VOICE_ISOLATION)
+        procVoice.processShortArrayInPlace(mixed)
+
+        val quietPartRms = rmsRange(mixed, 6000, 15000)
+        val voicePartRms = rmsRange(mixed, 24000, totalSamples)
+        val voiceToNoiseDb = 20.0 * kotlin.math.log10(voicePartRms / quietPartRms.coerceAtLeast(1e-7))
+        assertTrue("Main voice must stand > 18 dB above suppressed background, got $voiceToNoiseDb dB", voiceToNoiseDb > 18.0)
+        assertTrue("Main voice level must remain clearly audible (> 0.15 RMS), got $voicePartRms", voicePartRms > 0.15)
+    }
 }

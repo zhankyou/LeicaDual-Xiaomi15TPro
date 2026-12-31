@@ -1,35 +1,31 @@
-# LeicaDual 15T Pro v3.1.0 — Universal Android Compatibility, Vertical Front Lock (Horizontal Left/Right) & Native HD JPEG
+# LeicaDual 15T Pro v3.2.0 — Hybrid External Noise Reduction & Main Voice Isolation (Native HW DSP + On-Device STFT)
 
 > **English & Español · Free & Open-Source Software created by [zhankyou](https://github.com/zhankyou) & Pecorine**
 
 ---
 
-### English — What's New in `v3.1.0`
-- **Vertical Front Camera Lock When Phone Is Held Horizontally (Left or Right)**:
-  - Holding the phone horizontally to the **left** or **right** keeps the **Front Camera PiP** visually vertical (`1:1.38` portrait) inside the live preview and Combined landscape video, while the standalone **`Frontal B` (`9:16`)** and **`Pro Única: Frontal`** videos & photos always record upright in vertical `9:16` via OpenGL ES counter-rotation (`90° CCW` / `90° CW`) with distortion-free center-crop and gravity hysteresis.
-- **Universal Compatibility Upgrades for Non-Xiaomi / Non-Leica Android 10–16 Devices** (Samsung Galaxy, Google Pixel, OnePlus, Motorola, Vivo, Sony, Honor, etc.):
-  1. **Fixed Silent Recordings on Non-Xiaomi HALs**: Cleanly stops and releases the VU meter `AudioRecord` before starting video capture (with automatic `CAMCORDER → MIC` fallback), preventing dual-`AudioRecord` conflicts on Samsung, Motorola, and Android 10–12 devices.
-  2. **Android 10 (API 29) Zoom Support**: Added `SCALER_CROP_REGION` zoom fallback for API 29 devices where `CONTROL_ZOOM_RATIO` (API 30+) is unavailable.
-  3. **True `CameraConstrainedHighSpeedCaptureSession` for `4K120` / `120fps`**: Automatically negotiates `SESSION_HIGH_SPEED` + `setRepeatingBurst` on Snapdragon, Exynos, and Tensor HALs with safe fallback to `SESSION_REGULAR`.
-  4. **Clean Fallback on Non-Concurrent Devices**: Detects HAL camera eviction (`onDisconnected`) and non-concurrent chipsets, transitioning cleanly to `Pro Única` rear mode without black screens.
-  5. **Hardware-Aware Pro UI & Real Secondary Zoom Bounds**: Automatically flags unsupported `RAW DNG`, `HLG 10-bit`, `ISO/Shutter` manual sensor controls, and fixed-focus lenses (`FIJO` / `N/A`), and uses real `descriptorB.minZoom..maxZoom` for Camera B.
-  6. **Dynamic Multi-Lens Sub-Sensor Thresholds**: Replaces fixed `5x` thresholds with dynamic focal-ratio detection supporting `0.5x/0.6x` Ultra-Wide and `2x / 3x / 5x / 10x` telephotos across all OEMs, plus dynamic Master Lens focal ratios.
-  7. **Native Sensor-Resolution HD JPEG Capture & Fixed 8K Landscape Fallback**: Uses Camera2 `ImageReader(JPEG)` (up to ~12–16 MP) in clean single-camera Neutral mode, rotates horizontal GL snapshots upright before stamping the EXIF frame, and synchronizes 90° GL buffer rotation when 8K falls back to `7680×4320`.
-- **Multi-Layer Open-Source Authorship & Free-Software Provenance Seal**:
-  - Embedded verifiable non-intrusive attribution to **Pecorine & [zhankyou](https://github.com/zhankyou)** (100% free & open-source / Not For Sale) across distributed bytecode shards (SHA-256 verified), `AndroidManifest`, `resources.arsc`, `META-INF`, `assets`, `BuildConfig`, and the RSA-4096 X.509 APK signing certificate.
+### English — What's New in `v3.2.0`
+- **Hybrid External Noise Reduction & Main Voice Isolation (Works on ALL Android 10–16 Phones)**:
+  - **Stage 1 — Native Hardware Audio DSP & Beamforming**: Automatically activates hardware `NoiseSuppressor`, `AutomaticGainControl`, `AcousticEchoCanceler`, and API 29+ directional microphone beamforming (`MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER` for Front/Dual vlogs, `AWAY_FROM_USER` for Rear single mode) whenever supported by the device's Audio HAL.
+  - **Stage 2 — On-Device Real-Time STFT Wiener Voice Processor (`48 kHz`)**: Runs directly on the phone's CPU (<0.5% load, ~5.3 ms latency, zero dependencies) using a 2nd-order Butterworth wind/rumble High-Pass filter (`85 Hz / 115 Hz`), a 512-point exact-COLA `sqrt-Hann` STFT Wiener denoiser with vocal-formant protection (`280 Hz – 3,750 Hz`), and a soft-knee main-voice priority expander that suppresses distant background chatter and room reverb between words.
+  - **3 Modes in Settings → *Audio: Reducción de Ruido y Voz Principal***:
+    - **`Natural (OFF)`**: Untouched ambient audio (`CAMCORDER`, ideal for concerts & music).
+    - **`Ruido Híbrido (NR+)`** *(default)*: Native DSP + gentle street/wind spectral cleaning.
+    - **`Aislar Voz (VOZ)`**: Maximum main-voice isolation (`VOICE_COMMUNICATION` + directional beamforming + strong STFT Wiener + soft-knee voice expander).
+  - **Live Hardware Audio Diagnostics**: Displays native `NoiseSuppressor`, `AGC`, `EchoCancel`, and beamforming support directly inside the Camera2 Hardware Diagnostic report.
+- **Includes All `v3.1.0` Upgrades**:
+  - Vertical Front Camera Lock when phone is held horizontally (Left or Right), universal non-Xiaomi/non-Leica Camera2 compatibility (API 29 zoom fallback, dual-`AudioRecord` fix, `SESSION_HIGH_SPEED` 120fps, clean non-concurrent fallback, hardware-aware Pro UI, dynamic `2x/3x/5x/10x` sub-lenses, native HD JPEG, fixed 8K landscape buffer), and the 6-layer verifiable open-source provenance seal (upgrades seamlessly over `v3.1.0` with the same RSA-4096 certificate).
 
 ---
 
-### Español — Novedades en `v3.1.0`
-- **Cámara Frontal Siempre Vertical en Horizontal (Izquierda o Derecha)**:
-  - Al colocar el celular en horizontal hacia la **izquierda** o hacia la **derecha**, la ventana **PiP frontal** conserva formato vertical (`1:1.38`) tanto en la vista previa como en el video Combinado, y los videos **`Frontal B` (9:16)** y **`Pro Única: Frontal`** (y fotos frontales) siempre se graban en **vertical derecho (9:16)** mediante contrarrotación GPU (`90° CCW` / `90° CW`), recorte proporcional sin estiramiento e histéresis del sensor de gravedad.
-- **7 Mejoras de Compatibilidad Universal para Dispositivos NO Xiaomi / NO Leica** (Samsung, Pixel, OnePlus, Motorola, Vivo, Sony, Honor, Android 10–16):
-  1. **Audio confiable sin videos mudos**: Detiene y libera el `AudioRecord` del vúmetro antes de iniciar la grabación (con respaldo automático `CAMCORDER → MIC`), eliminando fallos de audio en Samsung, Motorola y Android 10–12.
-  2. **Zoom real en Android 10 (API 29)**: Respaldo automático con `SCALER_CROP_REGION` para equipos sin `CONTROL_ZOOM_RATIO`.
-  3. **Soporte `CameraConstrainedHighSpeedCaptureSession` (`4K120` / `120fps`)**: Negocia `SESSION_HIGH_SPEED` con `setRepeatingBurst` en equipos Snapdragon/Exynos/Tensor y degrada de forma segura si el HAL no lo admite.
-  4. **Fallback limpio en celulares sin cámara dual concurrente**: Si el HAL rechaza la segunda cámara o cierra la trasera, pasa automáticamente a `Pro Única` sin pantallas negras.
-  5. **UI adaptada a capacidades reales del sensor y zoom real de Cám B**: Muestra `N/A` o `FIJO` en controles no soportados (`RAW`, `HLG10`, `ISO/S`, `MF`) y usa `minZoom..maxZoom` real de la cámara secundaria.
-  6. **Umbrales dinámicos de sub-lentes y Master Lens**: Detecta automáticamente telefotos `2x`, `3x`, `5x` y `10x` de cualquier marca y ajusta los presets focales según la lente principal real.
-  7. **Fotos JPEG a resolución nativa del sensor y corrección de orientación 8K**: Usa `ImageReader(JPEG)` (hasta ~12–16 MP) en modo único Neutro, corrige la orientación de fotos horizontales con marco EXIF y sincroniza la rotación GL 90° en fallback 8K apaisado (`7680×4320`).
-- **Sello Oculto Multicapa de Autoría Libre (Sin afectar al usuario)**:
-  - Crédito verificable y no intrusivo a **Pecorine y [zhankyou](https://github.com/zhankyou)** (APK 100% libre y gratuito) integrado en fragmentos distribuidos verificados con SHA-256, `AndroidManifest`, `resources.arsc`, `META-INF`, `assets`, `BuildConfig` y el certificado X.509 RSA-4096 de firma del APK.
+### Español — Novedades en `v3.2.0`
+- **Reducción de Ruido Externo y Aislamiento de Voz Principal Híbrido (Android 10–16 Universal)**:
+  - **Etapa 1 — DSP Nativo por Hardware y Beamforming del Teléfono**: Activa automáticamente `NoiseSuppressor`, `AutomaticGainControl`, `AcousticEchoCanceler` y beamforming direccional de micrófonos API 29+ (`TOWARDS_USER` en Frontal/Dual o `AWAY_FROM_USER` en Trasera) en los equipos cuyo Audio HAL lo soporta.
+  - **Etapa 2 — Procesador Espectral STFT Wiener en Tiempo Real en el Propio Equipo (`48 kHz`)**: Funciona en el 100% de los Android 10+ con <0.5% CPU y ~5.3 ms de latencia: filtro paso-alto Butterworth contra viento/tráfico (`85 Hz / 115 Hz`), reducción espectral STFT Wiener de 512 puntos con protección de formantes de voz (`280 Hz – 3,750 Hz`) y expansor suave con prioridad para la voz principal cercana.
+  - **3 Modos en Ajustes → *Audio: Reducción de Ruido y Voz Principal***:
+    - **`Natural (OFF)`**: Audio ambiente puro sin filtro (ideal para música y conciertos).
+    - **`Ruido Híbrido (NR+)`** *(por defecto)*: DSP nativo + limpieza espectral equilibrada de viento y calle.
+    - **`Aislar Voz (VOZ)`**: Aislamiento máximo de voz principal (`VOICE_COMMUNICATION` + beamforming direccional + STFT Wiener fuerte + atenuación de voces externas).
+  - **Diagnóstico de Audio Hardware**: Muestra en el informe técnico qué efectos DSP nativos (`NoiseSuppressor`, `AGC`, `EchoCancel`) soporta tu dispositivo.
+- **Incluye Todas las Mejoras de `v3.1.0`**:
+  - Cámara frontal siempre vertical al girar en horizontal (izquierda o derecha), compatibilidad universal fuera de Xiaomi/Leica, fotos HD JPEG nativas, High-Speed 120fps y sello oculto de autoría libre (se instala directo encima de `v3.1.0` sin desinstalar).

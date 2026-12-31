@@ -20,6 +20,10 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.media.MediaScannerConnection
+import android.media.MicrophoneDirection
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -550,12 +554,82 @@ class DualVideoRecorder(
         return wasActive
     }
 
+    private class NativeAudioEffectBundle(
+        val noiseSuppressor: NoiseSuppressor?,
+        val agc: AutomaticGainControl?,
+        val aec: AcousticEchoCanceler?
+    ) {
+        fun release() {
+            try { noiseSuppressor?.release() } catch (_: Throwable) {}
+            try { agc?.release() } catch (_: Throwable) {}
+            try { aec?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun attachNativeAudioEnhancers(
+        audioRecord: AudioRecord,
+        mode: AudioNoiseReductionMode,
+        preferFrontMic: Boolean
+    ): NativeAudioEffectBundle? {
+        if (mode == AudioNoiseReductionMode.OFF) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val dir = if (preferFrontMic) {
+                    MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER
+                } else {
+                    MicrophoneDirection.MIC_DIRECTION_AWAY_FROM_USER
+                }
+                audioRecord.setPreferredMicrophoneDirection(dir)
+                val zoomDim = if (mode == AudioNoiseReductionMode.MAX_VOICE_ISOLATION) 0.85f else 0.60f
+                audioRecord.setPreferredMicrophoneFieldDimension(zoomDim)
+            } catch (_: Throwable) {
+            }
+        }
+        val sessionId = audioRecord.audioSessionId
+        val ns = try {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+            } else null
+        } catch (_: Throwable) { null }
+
+        val agc = try {
+            if (AutomaticGainControl.isAvailable()) {
+                AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+            } else null
+        } catch (_: Throwable) { null }
+
+        val aec = try {
+            if (mode == AudioNoiseReductionMode.MAX_VOICE_ISOLATION && AcousticEchoCanceler.isAvailable()) {
+                AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            } else null
+        } catch (_: Throwable) { null }
+
+        return NativeAudioEffectBundle(ns, agc, aec)
+    }
+
     @SuppressLint("MissingPermission")
-    private fun createBestAudioRecord(sampleRate: Int, bufferSize: Int): AudioRecord? {
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.CAMCORDER,
-            MediaRecorder.AudioSource.MIC
-        )
+    private fun createBestAudioRecord(
+        sampleRate: Int,
+        bufferSize: Int,
+        mode: AudioNoiseReductionMode = AudioNoiseReductionMode.OFF
+    ): AudioRecord? {
+        val sources = when (mode) {
+            AudioNoiseReductionMode.MAX_VOICE_ISOLATION -> intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.CAMCORDER,
+                MediaRecorder.AudioSource.MIC
+            )
+            AudioNoiseReductionMode.HYBRID_VOICE -> intArrayOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.CAMCORDER,
+                MediaRecorder.AudioSource.MIC
+            )
+            AudioNoiseReductionMode.OFF -> intArrayOf(
+                MediaRecorder.AudioSource.CAMCORDER,
+                MediaRecorder.AudioSource.MIC
+            )
+        }
         for (src in sources) {
             var rec: AudioRecord? = null
             try {
@@ -588,7 +662,8 @@ class DualVideoRecorder(
         orientationHintDegrees: Int,
         filePrefix: String = "15TPro",
         isCamAFront: Boolean = false,
-        isCamBFront: Boolean = false
+        isCamBFront: Boolean = false,
+        audioNoiseMode: AudioNoiseReductionMode = AudioNoiseReductionMode.HYBRID_VOICE
     ) {
         if (isRecordingFlag.getAndSet(true)) return
 
@@ -639,6 +714,7 @@ class DualVideoRecorder(
             var pipeA: StreamEncoderPipe? = null
             var pipeB: StreamEncoderPipe? = null
             var audioRecord: AudioRecord? = null
+            var nativeAudioEffects: NativeAudioEffectBundle? = null
             var videoDrainThread: Thread? = null
             val keepVideoDraining = AtomicBoolean(true)
             val recStartWallMs = System.currentTimeMillis()
@@ -750,11 +826,18 @@ class DualVideoRecorder(
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(4096)
 
-                audioRecord = createBestAudioRecord(sampleRate, minBuf * 2)
+                audioRecord = createBestAudioRecord(sampleRate, minBuf * 2, audioNoiseMode)
 
                 val audioReady = audioRecord?.state == AudioRecord.STATE_INITIALIZED
-                if (audioReady) {
-                    audioRecord?.startRecording()
+                val preferFrontMic = isCamAFront || (dualActive && isCamBFront)
+                val dspProcessor = if (audioNoiseMode != AudioNoiseReductionMode.OFF) {
+                    VoiceIsolationAudioProcessor(sampleRate = sampleRate, mode = audioNoiseMode)
+                } else {
+                    null
+                }
+                if (audioReady && audioRecord != null) {
+                    nativeAudioEffects = attachNativeAudioEnhancers(audioRecord, audioNoiseMode, preferFrontMic)
+                    audioRecord.startRecording()
                 }
 
                 val byteBuf = ByteArray(2048)
@@ -766,11 +849,16 @@ class DualVideoRecorder(
                     if (audioReady && audioRecord != null) {
                         val bytesRead = audioRecord.read(byteBuf, 0, byteBuf.size)
                         if (bytesRead > 0) {
-                            val samples = bytesRead / 2
-                            for (i in 0 until samples) {
-                                val lo = byteBuf[i * 2].toInt() and 0xFF
-                                val hi = byteBuf[i * 2 + 1].toInt()
-                                shortSample[i] = ((hi shl 8) or lo).toShort()
+                            val samples = if (dspProcessor != null) {
+                                dspProcessor.processPcm16BytesInPlace(byteBuf, bytesRead, shortSample)
+                            } else {
+                                val count = bytesRead / 2
+                                for (i in 0 until count) {
+                                    val lo = byteBuf[i * 2].toInt() and 0xFF
+                                    val hi = byteBuf[i * 2 + 1].toInt()
+                                    shortSample[i] = ((hi shl 8) or lo).toShort()
+                                }
+                                count
                             }
                             onAudioLevelDb(computeDbfs(shortSample, samples))
                             for (p in pipes) {
@@ -814,6 +902,7 @@ class DualVideoRecorder(
                 keepVideoDraining.set(false)
                 try { videoDrainThread?.join(500) } catch (_: Throwable) {}
 
+                try { nativeAudioEffects?.release() } catch (_: Throwable) {}
                 try { audioRecord?.stop() } catch (_: Throwable) {}
                 try { audioRecord?.release() } catch (_: Throwable) {}
 
