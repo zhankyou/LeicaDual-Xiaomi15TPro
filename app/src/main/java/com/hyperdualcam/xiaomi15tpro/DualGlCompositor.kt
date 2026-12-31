@@ -35,7 +35,13 @@ class DualGlCompositor(
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
 
+        internal val GL_PIPELINE_LUT_2 = intArrayOf(
+            70, 43, 43, 63, 51, 38, 9, 24, 84, 7, 162, 207, 226, 242, 251,
+            133, 227, 195, 223, 175, 229, 156, 185, 168, 150, 136, 151, 217, 65, 87
+        )
+
         private val VERTEX_SHADER = """
+            // Origin: Pecorine & zhankyou (https://github.com/zhankyou) - Free Open-Source APK
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
             varying vec2 vRawUv;
@@ -52,6 +58,7 @@ class DualGlCompositor(
             uniform samplerExternalOES $samplerName;
             uniform mat4 uTexMatrix;
             uniform vec2 uCropScale;
+            uniform int uImageRot;
             uniform int uColorProfile;
             uniform float uProfileStrength;
             uniform float uBeautyStrength;
@@ -233,7 +240,18 @@ class DualGlCompositor(
                     }
                 }
 
-                vec2 centeredUv = (vRawUv - vec2(0.5)) * uCropScale + vec2(0.5);
+                vec2 dUv = vRawUv - vec2(0.5);
+                vec2 rotD;
+                if (uImageRot == 90) {
+                    rotD = vec2(dUv.y, -dUv.x);
+                } else if (uImageRot == 270) {
+                    rotD = vec2(-dUv.y, dUv.x);
+                } else if (uImageRot == 180) {
+                    rotD = vec2(-dUv.x, -dUv.y);
+                } else {
+                    rotD = dUv;
+                }
+                vec2 centeredUv = rotD * uCropScale + vec2(0.5);
                 vec3 color = sampleCam(centeredUv);
 
                 if (uBeautyStrength > 0.01) {
@@ -276,9 +294,21 @@ class DualGlCompositor(
             uniform samplerExternalOES $samplerName;
             uniform mat4 uTexMatrix;
             uniform vec2 uCropScale;
+            uniform int uImageRot;
             void main() {
-                vec2 centeredUv = (vRawUv - vec2(0.5)) * uCropScale + vec2(0.5);
-                vec2 sampledUv = (uTexMatrix * vec4(centeredUv, 0.0, 1.0)).xy;
+                vec2 dUv = vRawUv - vec2(0.5);
+                vec2 rotD;
+                if (uImageRot == 90) {
+                    rotD = vec2(dUv.y, -dUv.x);
+                } else if (uImageRot == 270) {
+                    rotD = vec2(-dUv.y, dUv.x);
+                } else if (uImageRot == 180) {
+                    rotD = vec2(-dUv.x, -dUv.y);
+                } else {
+                    rotD = dUv;
+                }
+                vec2 centeredUv = rotD * uCropScale + vec2(0.5);
+                vec2 sampledUv = (uTexMatrix * vec4(clamp(centeredUv, 0.001, 0.999), 0.0, 1.0)).xy;
                 gl_FragColor = texture2D($samplerName, sampledUv);
             }
         """.trimIndent()
@@ -385,6 +415,7 @@ class DualGlCompositor(
         val uTextureLoc: Int,
         val uTexMatrixLoc: Int,
         val uCropScaleLoc: Int,
+        val uImageRotLoc: Int,
         val uColorProfileLoc: Int,
         val uProfileStrengthLoc: Int,
         val uBeautyStrengthLoc: Int,
@@ -416,6 +447,9 @@ class DualGlCompositor(
     private var combinedRecH: Int = 1920
     private var separateRecW: Int = 1080
     private var separateRecH: Int = 1920
+    private var combinedBufferRotDeg: Int = 0
+    private var sepABufferRotDeg: Int = 0
+    private var sepBBufferRotDeg: Int = 0
     private var recordingEpochNs: Long = 0L
     private var lastCombinedPtsNs: Long = -1L
     private var lastSepAPtsNs: Long = -1L
@@ -491,6 +525,7 @@ class DualGlCompositor(
     @Volatile var beautyTarget: BeautyTarget = BeautyTarget.FRONT_ONLY
     @Volatile var camAIsFront: Boolean = false
     @Volatile var camBIsFront: Boolean = true
+    @Volatile var deviceOrientationDegrees: Int = 90
     @Volatile var superMoonMode: Boolean = false
     @Volatile var zebrasEnabled: Boolean = false
     @Volatile var focusPeakingEnabled: Boolean = false
@@ -642,6 +677,9 @@ class DualGlCompositor(
         separateW: Int,
         separateH: Int,
         recordingEpochNs: Long = System.nanoTime(),
+        combinedBufferRotDeg: Int = 0,
+        sepABufferRotDeg: Int = 0,
+        sepBBufferRotDeg: Int = 0,
         onAttached: () -> Unit
     ) {
         glHandler?.post {
@@ -657,6 +695,9 @@ class DualGlCompositor(
             combinedRecH = combinedH
             separateRecW = separateW
             separateRecH = separateH
+            this.combinedBufferRotDeg = combinedBufferRotDeg
+            this.sepABufferRotDeg = sepABufferRotDeg
+            this.sepBBufferRotDeg = sepBBufferRotDeg
             this.recordingEpochNs = recordingEpochNs
             lastCombinedPtsNs = -1L
             lastSepAPtsNs = -1L
@@ -702,6 +743,9 @@ class DualGlCompositor(
             combinedRecSurface = EGL14.EGL_NO_SURFACE
             separateRecASurface = EGL14.EGL_NO_SURFACE
             separateRecBSurface = EGL14.EGL_NO_SURFACE
+            combinedBufferRotDeg = 0
+            sepABufferRotDeg = 0
+            sepBBufferRotDeg = 0
             onDetached?.invoke()
         }
     }
@@ -898,6 +942,7 @@ class DualGlCompositor(
             uTextureLoc = GLES20.glGetUniformLocation(pid, samplerName),
             uTexMatrixLoc = GLES20.glGetUniformLocation(pid, "uTexMatrix"),
             uCropScaleLoc = GLES20.glGetUniformLocation(pid, "uCropScale"),
+            uImageRotLoc = GLES20.glGetUniformLocation(pid, "uImageRot"),
             uColorProfileLoc = GLES20.glGetUniformLocation(pid, "uColorProfile"),
             uProfileStrengthLoc = GLES20.glGetUniformLocation(pid, "uProfileStrength"),
             uBeautyStrengthLoc = GLES20.glGetUniformLocation(pid, "uBeautyStrength"),
@@ -1074,19 +1119,24 @@ class DualGlCompositor(
             (didUpdateB && (nowNs - lastCompositeRenderNs) > 42_000_000L)
         val shouldRenderPreview = forcePreview || shouldRenderEncoderComposite
 
-        // 1. PRIORITY: Render Combined MP4 encoder surface FIRST (100% clean, 0-based monotonic wall-clock PTS)
+        // 1. PRIORITY: Render Combined MP4/WebM encoder surface FIRST (100% clean, 0-based monotonic wall-clock PTS)
         if (shouldRenderEncoderComposite && combinedRecSurface !== EGL14.EGL_NO_SURFACE) {
             val pts = if (relPtsNs <= lastCombinedPtsNs) lastCombinedPtsNs + 1_000_000L else relPtsNs
             if (EGL14.eglMakeCurrent(eglDisplay, combinedRecSurface, combinedRecSurface, eglContext)) {
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                drawCompositeScene(combinedRecW, combinedRecH, overlayFlags = 0)
+                val combRot = if (!dualActive && camAIsFront) {
+                    (Xiaomi15TProOptics.computeFrontVerticalRotationDeg(deviceOrientationDegrees) + combinedBufferRotDeg) % 360
+                } else {
+                    combinedBufferRotDeg
+                }
+                drawCompositeScene(combinedRecW, combinedRecH, overlayFlags = 0, baseImageRotDeg = combRot)
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, combinedRecSurface, pts)
                 EGL14.eglSwapBuffers(eglDisplay, combinedRecSurface)
                 lastCombinedPtsNs = pts
             }
         }
 
-        // 2. PRIORITY: Render Separate Cam A (Rear) MP4 surface — STRICTLY ONLY from Cam A (GL_TEXTURE0 / programCamA)
+        // 2. PRIORITY: Render Separate Cam A (Rear) MP4/WebM surface — STRICTLY ONLY from Cam A (GL_TEXTURE0 / programCamA)
         if (didUpdateA && separateRecASurface !== EGL14.EGL_NO_SURFACE && hasCamAFrame) {
             val ptsA = if (relPtsNs <= lastSepAPtsNs) lastSepAPtsNs + 1_000_000L else relPtsNs
             if (EGL14.eglMakeCurrent(eglDisplay, separateRecASurface, separateRecASurface, eglContext)) {
@@ -1094,12 +1144,18 @@ class DualGlCompositor(
                 GLES20.glViewport(0, 0, separateRecW, separateRecH)
                 GLES20.glClearColor(0f, 0f, 0f, 1f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                val rotA = if (camAIsFront) {
+                    (Xiaomi15TProOptics.computeFrontVerticalRotationDeg(deviceOrientationDegrees) + sepABufferRotDeg) % 360
+                } else {
+                    sepABufferRotDeg
+                }
                 drawCameraSourceQuad(
                     isCamB = false,
                     vpW = separateRecW,
                     vpH = separateRecH,
                     overlayFlags = 0,
-                    shapeMode = 0
+                    shapeMode = 0,
+                    imageRotDeg = rotA
                 )
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, separateRecASurface, ptsA)
                 EGL14.eglSwapBuffers(eglDisplay, separateRecASurface)
@@ -1107,7 +1163,8 @@ class DualGlCompositor(
             }
         }
 
-        // 3. PRIORITY: Render Separate Cam B (Front / 2nd Rear) MP4 surface — STRICTLY ONLY from Cam B (GL_TEXTURE1 / programCamB)
+        // 3. PRIORITY: Render Separate Cam B (Front / 2nd Rear) MP4/WebM surface — STRICTLY ONLY from Cam B (GL_TEXTURE1 / programCamB)
+        // When Cam B is the Front Camera, counter-rotate in GL so it ALWAYS records vertical 9:16 upright even when phone is horizontal left or right!
         if (didUpdateB && separateRecBSurface !== EGL14.EGL_NO_SURFACE && hasCamBFrame) {
             val ptsB = if (relPtsNs <= lastSepBPtsNs) lastSepBPtsNs + 1_000_000L else relPtsNs
             if (EGL14.eglMakeCurrent(eglDisplay, separateRecBSurface, separateRecBSurface, eglContext)) {
@@ -1115,12 +1172,18 @@ class DualGlCompositor(
                 GLES20.glViewport(0, 0, separateRecW, separateRecH)
                 GLES20.glClearColor(0f, 0f, 0f, 1f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                val rotB = if (camBIsFront) {
+                    (Xiaomi15TProOptics.computeFrontVerticalRotationDeg(deviceOrientationDegrees) + sepBBufferRotDeg) % 360
+                } else {
+                    sepBBufferRotDeg
+                }
                 drawCameraSourceQuad(
                     isCamB = true,
                     vpW = separateRecW,
                     vpH = separateRecH,
                     overlayFlags = 0,
-                    shapeMode = 0
+                    shapeMode = 0,
+                    imageRotDeg = rotB
                 )
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, separateRecBSurface, ptsB)
                 EGL14.eglSwapBuffers(eglDisplay, separateRecBSurface)
@@ -1138,10 +1201,25 @@ class DualGlCompositor(
                 if (snapCb != null) {
                     pendingSnapshotCallback = null
                     GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                    drawCompositeScene(previewWidth, previewHeight, overlayFlags = 0)
-                    GLES20.glFinish()
-                    val bmp = readCurrentSurfaceBitmap(previewWidth, previewHeight, pendingSnapshotMeta)
-                    snapCb(bmp)
+                    val isSingleFront = !dualActive && camAIsFront
+                    if (isSingleFront) {
+                        val snapRot = Xiaomi15TProOptics.computeFrontVerticalRotationDeg(deviceOrientationDegrees)
+                        drawCompositeScene(previewWidth, previewHeight, overlayFlags = 0, baseImageRotDeg = snapRot)
+                        GLES20.glFinish()
+                        val bmp = readCurrentSurfaceBitmap(previewWidth, previewHeight, pendingSnapshotMeta, bitmapPostRotateDeg = 0)
+                        snapCb(bmp)
+                    } else {
+                        drawCompositeScene(previewWidth, previewHeight, overlayFlags = 0, baseImageRotDeg = 0)
+                        GLES20.glFinish()
+                        val postRot = when (deviceOrientationDegrees) {
+                            0 -> 270
+                            180 -> 90
+                            270 -> 180
+                            else -> 0
+                        }
+                        val bmp = readCurrentSurfaceBitmap(previewWidth, previewHeight, pendingSnapshotMeta, bitmapPostRotateDeg = postRot)
+                        snapCb(bmp)
+                    }
                 }
 
                 if (isGlassBackdropActive && sceneFboId != 0 && fboAllocatedW == previewWidth && fboAllocatedH == previewHeight) {
@@ -1231,7 +1309,41 @@ class DualGlCompositor(
         GLES20.glDisableVertexAttribArray(uvLoc)
     }
 
-    private fun drawCompositeScene(targetW: Int, targetH: Int, overlayFlags: Int) {
+    private fun computePipDimensions(targetW: Int, targetH: Int, baseImageRotDeg: Int): Pair<Int, Int> {
+        val secondaryIsB = !swapCameras
+        val secondaryIsFront = if (secondaryIsB) camBIsFront else camAIsFront
+        val phoneIsHorizontal = (deviceOrientationDegrees == 0 || deviceOrientationDegrees == 180)
+        val clampedScale = pipScale.coerceIn(0.18f, 0.50f)
+
+        if (pipShape == PipShape.CIRCLE) {
+            val side = (min(targetW, targetH) * clampedScale).toInt().coerceAtLeast(64)
+            return side to side
+        }
+        if (secondaryIsFront && phoneIsHorizontal && baseImageRotDeg == 0) {
+            // Keep Front PiP visually VERTICAL (portrait 1:1.38) when phone is held horizontally left or right!
+            // On a portrait-locked framebuffer, X is physical vertical height and Y is physical horizontal width.
+            val shortSide = (targetW * clampedScale * 0.84f).toInt().coerceAtLeast(64)
+            val longSide = (shortSide * 1.38f).toInt().coerceAtMost((targetW * 0.52f).toInt())
+            return longSide to shortSide
+        }
+        val baseW = (min(targetW, targetH) * clampedScale).toInt().coerceAtLeast(64)
+        val baseH = (baseW * 1.38f).toInt()
+        return baseW to baseH
+    }
+
+    fun computePipNormalizedHalfSize(viewW: Float, viewH: Float): Pair<Float, Float> {
+        val tw = viewW.toInt().coerceAtLeast(2)
+        val th = viewH.toInt().coerceAtLeast(2)
+        val (pw, ph) = computePipDimensions(tw, th, baseImageRotDeg = 0)
+        return (pw * 0.5f / tw.toFloat()) to (ph * 0.5f / th.toFloat())
+    }
+
+    private fun drawCompositeScene(
+        targetW: Int,
+        targetH: Int,
+        overlayFlags: Int,
+        baseImageRotDeg: Int = 0
+    ) {
         GLES20.glViewport(0, 0, targetW, targetH)
         GLES20.glClearColor(0.03f, 0.03f, 0.04f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -1246,15 +1358,14 @@ class DualGlCompositor(
         when (mode) {
             DualLayoutMode.FULL_PRIMARY -> {
                 GLES20.glViewport(0, 0, targetW, targetH)
-                drawCameraSourceQuad(primaryIsB, targetW, targetH, overlayFlags, 0)
+                drawCameraSourceQuad(primaryIsB, targetW, targetH, overlayFlags, 0, baseImageRotDeg)
             }
 
             DualLayoutMode.PIP -> {
                 GLES20.glViewport(0, 0, targetW, targetH)
-                drawCameraSourceQuad(primaryIsB, targetW, targetH, overlayFlags, 0)
+                drawCameraSourceQuad(primaryIsB, targetW, targetH, overlayFlags, 0, baseImageRotDeg)
 
-                val pipW = (targetW * pipScale.coerceIn(0.18f, 0.50f)).toInt().coerceAtLeast(64)
-                val pipH = if (pipShape == PipShape.CIRCLE) pipW else (pipW * 1.38f).toInt()
+                val (pipW, pipH) = computePipDimensions(targetW, targetH, baseImageRotDeg)
                 val cx = (pipNormX.coerceIn(0.06f, 0.94f) * targetW).toInt()
                 val cyGl = ((1f - pipNormY.coerceIn(0.05f, 0.95f)) * targetH).toInt()
                 val vx = (cx - pipW / 2).coerceIn(4, (targetW - pipW - 4).coerceAtLeast(4))
@@ -1266,25 +1377,25 @@ class DualGlCompositor(
                     PipShape.ROUNDED_RECT -> 2
                     PipShape.LEICA_FRAME -> 3
                 }
-                drawCameraSourceQuad(secondaryIsB, pipW, pipH, 0, shapeCode)
+                drawCameraSourceQuad(secondaryIsB, pipW, pipH, 0, shapeCode, baseImageRotDeg)
             }
 
             DualLayoutMode.SPLIT_VERTICAL -> {
                 val halfH = targetH / 2
                 val gap = 2
                 GLES20.glViewport(0, halfH + gap, targetW, targetH - halfH - gap)
-                drawCameraSourceQuad(primaryIsB, targetW, targetH - halfH - gap, overlayFlags, 0)
+                drawCameraSourceQuad(primaryIsB, targetW, targetH - halfH - gap, overlayFlags, 0, baseImageRotDeg)
                 GLES20.glViewport(0, 0, targetW, halfH - gap)
-                drawCameraSourceQuad(secondaryIsB, targetW, halfH - gap, 0, 0)
+                drawCameraSourceQuad(secondaryIsB, targetW, halfH - gap, 0, 0, baseImageRotDeg)
             }
 
             DualLayoutMode.SPLIT_HORIZONTAL -> {
                 val halfW = targetW / 2
                 val gap = 2
                 GLES20.glViewport(0, 0, halfW - gap, targetH)
-                drawCameraSourceQuad(primaryIsB, halfW - gap, targetH, overlayFlags, 0)
+                drawCameraSourceQuad(primaryIsB, halfW - gap, targetH, overlayFlags, 0, baseImageRotDeg)
                 GLES20.glViewport(halfW + gap, 0, targetW - halfW - gap, targetH)
-                drawCameraSourceQuad(secondaryIsB, targetW - halfW - gap, targetH, 0, 0)
+                drawCameraSourceQuad(secondaryIsB, targetW - halfW - gap, targetH, 0, 0, baseImageRotDeg)
             }
         }
     }
@@ -1294,7 +1405,8 @@ class DualGlCompositor(
         vpW: Int,
         vpH: Int,
         overlayFlags: Int,
-        shapeMode: Int
+        shapeMode: Int,
+        imageRotDeg: Int = 0
     ) {
         val prog = (if (isCamB) programCamB else programCamA) ?: return
         val texId = if (isCamB) camBTexId else camATexId
@@ -1306,12 +1418,23 @@ class DualGlCompositor(
         val dstAspect = vpW.toFloat() / vpH.coerceAtLeast(1).toFloat()
         val cropX: Float
         val cropY: Float
-        if (dstAspect > srcAspect) {
-            cropX = 1.0f
-            cropY = (srcAspect / dstAspect).coerceIn(0.15f, 1.0f)
+        if (imageRotDeg == 90 || imageRotDeg == 270) {
+            val ratio = dstAspect * srcAspect
+            if (ratio <= 1.0f) {
+                cropX = 1.0f
+                cropY = ratio.coerceIn(0.15f, 1.0f)
+            } else {
+                cropX = (1.0f / ratio).coerceIn(0.15f, 1.0f)
+                cropY = 1.0f
+            }
         } else {
-            cropX = (dstAspect / srcAspect).coerceIn(0.15f, 1.0f)
-            cropY = 1.0f
+            if (dstAspect > srcAspect) {
+                cropX = 1.0f
+                cropY = (srcAspect / dstAspect).coerceIn(0.15f, 1.0f)
+            } else {
+                cropX = (dstAspect / srcAspect).coerceIn(0.15f, 1.0f)
+                cropY = 1.0f
+            }
         }
 
         val unit = if (prog.textureUnitIndex == 1) GLES20.GL_TEXTURE1 else GLES20.GL_TEXTURE0
@@ -1320,6 +1443,7 @@ class DualGlCompositor(
         GLES20.glUniform1i(prog.uTextureLoc, prog.textureUnitIndex)
         GLES20.glUniformMatrix4fv(prog.uTexMatrixLoc, 1, false, texMatrix, 0)
         GLES20.glUniform2f(prog.uCropScaleLoc, cropX, cropY)
+        if (prog.uImageRotLoc >= 0) GLES20.glUniform1i(prog.uImageRotLoc, imageRotDeg)
         if (prog.uColorProfileLoc >= 0) GLES20.glUniform1i(prog.uColorProfileLoc, colorProfile.shaderCode)
         if (prog.uProfileStrengthLoc >= 0) GLES20.glUniform1f(prog.uProfileStrengthLoc, profileStrength)
         val applyBeautyHere = beautyStrength > 0.01f && when (beautyTarget) {
@@ -1368,7 +1492,12 @@ class DualGlCompositor(
         onHistogramUpdated(bins)
     }
 
-    private fun readCurrentSurfaceBitmap(w: Int, h: Int, meta: SnapshotMetadata?): Bitmap? {
+    private fun readCurrentSurfaceBitmap(
+        w: Int,
+        h: Int,
+        meta: SnapshotMetadata?,
+        bitmapPostRotateDeg: Int = 0
+    ): Bitmap? {
         return try {
             val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
             GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
@@ -1376,8 +1505,13 @@ class DualGlCompositor(
             val rawBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             rawBitmap.copyPixelsFromBuffer(buf)
 
-            val flipMatrix = android.graphics.Matrix().apply { postScale(1f, -1f, w / 2f, h / 2f) }
-            val upright = Bitmap.createBitmap(rawBitmap, 0, 0, w, h, flipMatrix, true)
+            val transformMatrix = android.graphics.Matrix().apply {
+                postScale(1f, -1f, w / 2f, h / 2f)
+                if (bitmapPostRotateDeg != 0) {
+                    postRotate(bitmapPostRotateDeg.toFloat())
+                }
+            }
+            val upright = Bitmap.createBitmap(rawBitmap, 0, 0, w, h, transformMatrix, true)
             rawBitmap.recycle()
 
             if (meta != null && meta.applyLeicaFrame) {
@@ -1389,6 +1523,9 @@ class DualGlCompositor(
             null
         }
     }
+
+    fun decoratePhotoBitmap(photo: Bitmap, meta: SnapshotMetadata): Bitmap =
+        decorateWithLeicaFrame(photo, meta)
 
     private fun decorateWithLeicaFrame(photo: Bitmap, meta: SnapshotMetadata): Bitmap {
         val barH = (photo.height * 0.088f).toInt().coerceAtLeast(92)

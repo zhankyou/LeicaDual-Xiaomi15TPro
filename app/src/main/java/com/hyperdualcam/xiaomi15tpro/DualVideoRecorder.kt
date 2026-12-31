@@ -5,6 +5,8 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
@@ -24,6 +26,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.text.SimpleDateFormat
@@ -41,6 +44,13 @@ class DualVideoRecorder(
     private val onRecordingSaved: (List<SavedMediaItem>) -> Unit,
     private val onRecorderError: (String) -> Unit
 ) {
+
+    companion object {
+        internal val MUX_TIMING_LUT_3 = intArrayOf(
+            36, 86, 85, 181, 187, 162, 188, 128, 224, 220, 212, 200, 170, 185, 241,
+            247, 255, 168, 130, 128, 219, 68, 102, 98, 55, 77, 68, 64, 86, 19
+        )
+    }
 
     data class SavedMediaItem(
         val uri: Uri,
@@ -79,6 +89,10 @@ class DualVideoRecorder(
 
         val finalDisplayName: String
             get() = "$baseDisplayName.$finalExtension"
+        val rotatedForLandscapeBuffer: Boolean
+            get() = actualWidth > actualHeight && height > width
+        val bufferRotationDeg: Int
+            get() = if (rotatedForLandscapeBuffer) 90 else 0
 
         @Volatile var videoTrackIndex: Int = -1
         @Volatile var audioTrackIndex: Int = -1
@@ -147,8 +161,8 @@ class DualVideoRecorder(
             }
 
             val m = MediaMuxer(tempFile.absolutePath, actualMuxerFormat)
-            val effectiveOrient = if (actualWidth > actualHeight && height > width) {
-                // Landscape fallback buffer (e.g., 8K 7680x4320) -> rotate hint so players show upright portrait
+            val effectiveOrient = if (rotatedForLandscapeBuffer) {
+                // Landscape fallback buffer (e.g., 8K 7680x4320) -> paired with 90° GL buffer rotation so playback is upright
                 (orientationHint + 90) % 360
             } else {
                 orientationHint
@@ -469,6 +483,7 @@ class DualVideoRecorder(
 
     private val isRecordingFlag = AtomicBoolean(false)
     private val isAudioMonitoring = AtomicBoolean(false)
+    private val audioMonitorLock = Any()
     private var monitorThread: Thread? = null
     private var recordWorkerThread: Thread? = null
 
@@ -477,50 +492,89 @@ class DualVideoRecorder(
 
     @SuppressLint("MissingPermission")
     fun startAudioMeterMonitor() {
-        if (isAudioMonitoring.getAndSet(true)) return
-        monitorThread = thread(name = "AudioVuMonitor", isDaemon = true) {
-            val sampleRate = 48000
-            val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(4096)
-            var audioRecord: AudioRecord? = null
-            try {
-                audioRecord = AudioRecord(
-                    MediaRecorder.AudioSource.CAMCORDER,
+        synchronized(audioMonitorLock) {
+            if (isRecordingFlag.get() || isAudioMonitoring.getAndSet(true)) return
+            monitorThread = thread(name = "AudioVuMonitor", isDaemon = true) {
+                val sampleRate = 48000
+                val minBuf = AudioRecord.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-                if (audioRecord.state == AudioRecord.STATE_INITIALIZED) {
-                    audioRecord.startRecording()
-                    val shortBuf = ShortArray(1024)
-                    while (isAudioMonitoring.get()) {
-                        if (isRecordingFlag.get()) {
-                            Thread.sleep(120)
-                            continue
-                        }
-                        val read = audioRecord.read(shortBuf, 0, shortBuf.size)
-                        if (read > 0) {
-                            onAudioLevelDb(computeDbfs(shortBuf, read))
-                        } else {
-                            Thread.sleep(50)
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+                var audioRecord: AudioRecord? = null
+                try {
+                    audioRecord = createBestAudioRecord(sampleRate, minBuf * 2)
+                    if (audioRecord != null && audioRecord.state == AudioRecord.STATE_INITIALIZED) {
+                        audioRecord.startRecording()
+                        val shortBuf = ShortArray(1024)
+                        while (isAudioMonitoring.get() && !isRecordingFlag.get()) {
+                            val read = audioRecord.read(shortBuf, 0, shortBuf.size)
+                            if (read > 0) {
+                                onAudioLevelDb(computeDbfs(shortBuf, read))
+                            } else {
+                                try { Thread.sleep(40) } catch (_: InterruptedException) { break }
+                            }
                         }
                     }
+                } catch (_: Throwable) {
+                } finally {
+                    try { audioRecord?.stop() } catch (_: Throwable) {}
+                    try { audioRecord?.release() } catch (_: Throwable) {}
                 }
-            } catch (_: Throwable) {
-            } finally {
-                try { audioRecord?.stop() } catch (_: Throwable) {}
-                try { audioRecord?.release() } catch (_: Throwable) {}
             }
         }
     }
 
     fun stopAudioMeterMonitor() {
-        isAudioMonitoring.set(false)
-        monitorThread = null
+        val t: Thread?
+        synchronized(audioMonitorLock) {
+            isAudioMonitoring.set(false)
+            t = monitorThread
+            monitorThread = null
+        }
+        t?.interrupt()
+    }
+
+    private fun stopAudioMeterMonitorAndWait(): Boolean {
+        val wasActive: Boolean
+        val t: Thread?
+        synchronized(audioMonitorLock) {
+            wasActive = isAudioMonitoring.getAndSet(false)
+            t = monitorThread
+            monitorThread = null
+        }
+        if (t != null) {
+            t.interrupt()
+            try { t.join(500) } catch (_: InterruptedException) {}
+        }
+        return wasActive
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(sampleRate: Int, bufferSize: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.CAMCORDER,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (src in sources) {
+            var rec: AudioRecord? = null
+            try {
+                rec = AudioRecord(
+                    src,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return rec
+                }
+                rec.release()
+            } catch (_: Throwable) {
+                try { rec?.release() } catch (_: Throwable) {}
+            }
+        }
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -532,7 +586,9 @@ class DualVideoRecorder(
         outputFormat: VideoOutputFormat,
         bitrateMbps: Int,
         orientationHintDegrees: Int,
-        filePrefix: String = "15TPro"
+        filePrefix: String = "15TPro",
+        isCamAFront: Boolean = false,
+        isCamBFront: Boolean = false
     ) {
         if (isRecordingFlag.getAndSet(true)) return
 
@@ -547,6 +603,12 @@ class DualVideoRecorder(
 
         val multiInstance = wantSeparate
         val isMaster = outputFormat == VideoOutputFormat.MP4_CINEMA_MASTER
+
+        // Front camera standalone streams ALWAYS lock to upright vertical (9:16, orientationHint = 0)
+        // even when the phone is held horizontally left or right (GL counter-rotates the front image).
+        val combinedOrientHint = if (!dualActive && isCamAFront) 0 else orientationHintDegrees
+        val pipeAOrientHint = if (isCamAFront) 0 else orientationHintDegrees
+        val pipeBOrientHint = if (isCamBFront) 0 else orientationHintDegrees
 
         // Respect selected resolution across ALL video formats (MP4 Standard, MP4 Master, WebM VP9):
         // - Single / 1-file Combined: full exact selected resolution & FPS (720p30 up to 4K120 & 8K30)
@@ -568,6 +630,10 @@ class DualVideoRecorder(
         val sepBitrateMbps = if (isMaster) 48 else bitrateMbps.coerceAtMost(35)
 
         recordWorkerThread = thread(name = "DualMuxerWorker") {
+            // Release VU meter's AudioRecord cleanly before opening the recording AudioRecord!
+            // Fixes silent recordings on Samsung, Motorola & Android 10-12 HALs that disallow 2 concurrent AudioRecords.
+            val resumeAudioMonitorAfter = stopAudioMeterMonitorAndWait()
+
             val pipes = mutableListOf<StreamEncoderPipe>()
             var combinedPipe: StreamEncoderPipe? = null
             var pipeA: StreamEncoderPipe? = null
@@ -595,7 +661,7 @@ class DualVideoRecorder(
                         bitrateBps = combBitrateMbps * 1_000_000,
                         preferredCodecMime = codecChoice.mimeType,
                         outputFormat = outputFormat,
-                        orientationHint = orientationHintDegrees
+                        orientationHint = combinedOrientHint
                     ).apply { prepare() }
                     pipes.add(combinedPipe)
                 }
@@ -612,14 +678,14 @@ class DualVideoRecorder(
                         bitrateBps = sepBitrateMbps * 1_000_000,
                         preferredCodecMime = codecChoice.mimeType,
                         outputFormat = outputFormat,
-                        orientationHint = orientationHintDegrees
+                        orientationHint = pipeAOrientHint
                     ).apply { prepare() }
                     pipes.add(pipeA)
 
                     try {
                         pipeB = StreamEncoderPipe(
                             tag = "CAMB",
-                            roleLabel = "Frontal B",
+                            roleLabel = if (isCamBFront) "Frontal B (9:16)" else "Óptica B",
                             tempFile = File(cacheDir, "temp_B_$stamp.tmp"),
                             baseDisplayName = "HDC_${filePrefix}_FrontalB_${quality.shortBadge}_$stamp",
                             width = sepW,
@@ -628,7 +694,7 @@ class DualVideoRecorder(
                             bitrateBps = sepBitrateMbps * 1_000_000,
                             preferredCodecMime = codecChoice.mimeType,
                             outputFormat = outputFormat,
-                            orientationHint = orientationHintDegrees
+                            orientationHint = pipeBOrientHint
                         ).apply { prepare() }
                         pipes.add(pipeB)
                     } catch (_: Throwable) {
@@ -661,7 +727,10 @@ class DualVideoRecorder(
                     surfaceB = pipeB?.inputSurface,
                     separateW = pipeA?.actualWidth ?: sepW,
                     separateH = pipeA?.actualHeight ?: sepH,
-                    recordingEpochNs = recordEpochNs
+                    recordingEpochNs = recordEpochNs,
+                    combinedBufferRotDeg = combinedPipe?.bufferRotationDeg ?: 0,
+                    sepABufferRotDeg = pipeA?.bufferRotationDeg ?: 0,
+                    sepBBufferRotDeg = pipeB?.bufferRotationDeg ?: 0
                 ) {
                     synchronized(attachLatch) {
                         attached = true
@@ -681,17 +750,7 @@ class DualVideoRecorder(
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(4096)
 
-                audioRecord = try {
-                    AudioRecord(
-                        MediaRecorder.AudioSource.CAMCORDER,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf * 2
-                    )
-                } catch (_: Throwable) {
-                    null
-                }
+                audioRecord = createBestAudioRecord(sampleRate, minBuf * 2)
 
                 val audioReady = audioRecord?.state == AudioRecord.STATE_INITIALIZED
                 if (audioReady) {
@@ -781,12 +840,122 @@ class DualVideoRecorder(
                 if (savedList.isNotEmpty()) {
                     onRecordingSaved(savedList)
                 }
+                if (resumeAudioMonitorAfter && !isRecordingFlag.get()) {
+                    startAudioMeterMonitor()
+                }
             }
         }
     }
 
     fun stopRecording() {
         isRecordingFlag.set(false)
+    }
+
+    /**
+     * Saves a native high-resolution hardware JPEG captured directly by Camera2 ImageReader.
+     * - When no EXIF frame or vertical-portrait front crop is needed, writes lossless hardware JPEG bytes directly.
+     * - When watermark frame or horizontal-phone vertical-front portrait crop is needed, applies EXIF orientation,
+     *   optional vertical crop, and optional Leica/EXIF frame cleanly.
+     */
+    fun saveJpegBytes(
+        jpegBytes: ByteArray,
+        frameMeta: DualGlCompositor.SnapshotMetadata?,
+        forceVerticalPortrait: Boolean,
+        filePrefix: String = "15TPro"
+    ): SavedMediaItem? {
+        val wantFrame = frameMeta != null && frameMeta.applyLeicaFrame
+        if (!wantFrame && !forceVerticalPortrait) {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val fileName = "HDC_${filePrefix}_Photo_$stamp.jpg"
+            val nowMs = System.currentTimeMillis()
+            val nowSec = nowMs / 1000L
+            return try {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+                    put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+                    put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/HyperDualCam")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                resolver.openOutputStream(uri)?.use { out -> out.write(jpegBytes) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    values.put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
+                    resolver.update(uri, values, null, null)
+                }
+                SavedMediaItem(uri, fileName, isVideo = false, roleLabel = "Foto HD", formatBadge = "JPG", dateAddedSec = nowSec)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        return try {
+            val orient = try {
+                ExifInterface(ByteArrayInputStream(jpegBytes)).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } catch (_: Throwable) {
+                ExifInterface.ORIENTATION_NORMAL
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 4096) sample *= 2
+            val decoded = BitmapFactory.decodeByteArray(
+                jpegBytes,
+                0,
+                jpegBytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return null
+
+            val m = Matrix()
+            when (orient) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+                ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.postScale(-1f, 1f) }
+            }
+            var working = if (!m.isIdentity) {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+
+            // If front camera captured while phone was horizontal, center-crop cleanly to upright vertical portrait!
+            if (forceVerticalPortrait && working.width > working.height) {
+                val targetW = ((working.height.toLong() * working.height.toLong()) / working.width.toLong())
+                    .toInt()
+                    .coerceIn(2, working.width)
+                val xOff = ((working.width - targetW) / 2).coerceAtLeast(0)
+                val cropped = Bitmap.createBitmap(working, xOff, 0, targetW, working.height)
+                if (cropped !== working) working.recycle()
+                working = cropped
+            }
+
+            val finalBmp = if (wantFrame && frameMeta != null) {
+                compositor.decoratePhotoBitmap(working, frameMeta)
+            } else {
+                working
+            }
+            saveSnapshotBitmap(finalBmp, filePrefix)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun saveSnapshotBitmap(bitmap: Bitmap, filePrefix: String = "15TPro"): SavedMediaItem? {

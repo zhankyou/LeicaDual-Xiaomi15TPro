@@ -15,6 +15,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
 import android.media.MediaActionSound
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -196,18 +197,32 @@ class MainActivity : Activity(), SensorEventListener {
                     }
                 }
             },
-            onActiveStateChanged = { _, statusText ->
+            onActiveStateChanged = { isDualStreaming, statusText ->
                 uiHandler.post {
                     if (::monitorOverlay.isInitialized && !isFinishing && !isDestroyed) {
+                        if (!isDualStreaming) {
+                            controlSecondaryZoom = false
+                        }
                         val isMoon = cameraController.sessionMode == CameraSessionMode.SUPER_MOON
+                        val isSingleFront = cameraController.sessionMode == CameraSessionMode.SINGLE_PRO_FRONT
                         monitorOverlay.showSuperMoonReticle = isMoon
+                        monitorOverlay.showFrontVerticalGuide = isSingleFront &&
+                            (deviceOrientationDegrees == 0 || deviceOrientationDegrees == 180)
                         monitorOverlay.invalidate()
                         refreshTopAndBottomUi()
                         val minZ = cameraController.getMinZoomA()
                         val maxZ = cameraController.getMaxZoomA()
                         val descA = cameraController.getPrimaryLensDescriptor()
-                        val isLeica = cameraController.hardwareProfile?.isXiaomiLeicaFlagship ?: true
+                        val isLeica = cameraController.hardwareProfile?.isXiaomiLeicaFlagship ?: false
+                        val baseEq = descA?.equivalent35mm ?: 23
                         zoomRulerView.setZoomBounds(minZ, maxZ)
+                        zoomRulerView.setMasterPresets(
+                            Xiaomi15TProOptics.buildMasterLensPresets(
+                                baseEq35mm = baseEq,
+                                maxZoom = maxZ,
+                                isXiaomiLeica = isLeica
+                            )
+                        )
                         if (isMoon) {
                             zoomRulerView.setStandardPresets(Xiaomi15TProOptics.buildSuperMoonPresets(maxZ))
                             zoomRulerView.setZoomExternal(cameraController.zoomRatioA)
@@ -216,7 +231,7 @@ class MainActivity : Activity(), SensorEventListener {
                                 Xiaomi15TProOptics.buildAdaptiveStandardPresets(
                                     minZoom = minZ,
                                     maxZoom = maxZ,
-                                    baseEq35mm = descA?.equivalent35mm ?: 23,
+                                    baseEq35mm = baseEq,
                                     isXiaomiLeica = isLeica
                                 )
                             )
@@ -879,7 +894,12 @@ class MainActivity : Activity(), SensorEventListener {
                 applySelectedZoom(ratio)
             },
             onMasterLensToggled = { isMaster ->
-                showEphemeralBanner(if (isMaster) "Master Lens: 35 / 50 / 90 / 115mm" else "Ópticas Leica: 0.6x / 1x / 2x / 5x")
+                val isLeica = cameraController.hardwareProfile?.isXiaomiLeicaFlagship == true
+                showEphemeralBanner(
+                    if (isMaster) "Master Lens: 35 / 50 / 90 / 115mm"
+                    else if (isLeica) "Ópticas Leica: 0.6x / 1x / 2x / 5x"
+                    else "Ópticas adaptadas al sensor"
+                )
             },
             onExpansionChanged = { expanded ->
                 val lp = zoomRulerShell.layoutParams as LinearLayout.LayoutParams
@@ -985,7 +1005,12 @@ class MainActivity : Activity(), SensorEventListener {
                     }
                     CameraSessionMode.DUAL_BACK_FRONT -> {
                         compositor.swapCameras = !compositor.swapCameras
-                        showEphemeralBanner(if (compositor.swapCameras) "Selfie en pantalla principal" else "Trasera Leica en pantalla principal")
+                        val rearTitle = if (cameraController.hardwareProfile?.isXiaomiLeicaFlagship == true) {
+                            "Trasera Leica"
+                        } else {
+                            "Cámara trasera"
+                        }
+                        showEphemeralBanner(if (compositor.swapCameras) "Selfie en pantalla principal" else "$rearTitle en pantalla principal")
                     }
                 }
             }
@@ -1220,16 +1245,27 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun applyProDialProgress(norm: Float) {
         val ms = cameraController.manualSettings
+        val descA = cameraController.getPrimaryLensDescriptor()
+        val supportsManual = descA?.supportsManualSensor ?: true
+        val supportsMf = (descA?.minFocusDistance ?: 0f) > 0f
         when (activeProTab) {
             ProParamTab.EV -> {
                 val ev = (((norm * 24f).roundToInt() - 12) * 0.25f).coerceIn(-3.0f, 3.0f)
                 cameraController.updateManualSettings(ms.copy(isManualExposure = false, evCompensationSteps = ev))
             }
             ProParamTab.ISO -> {
+                if (!supportsManual) {
+                    showEphemeralBanner("ISO manual no soportado por este sensor")
+                    return
+                }
                 val idx = (norm * (isoPresets.size - 1)).roundToInt().coerceIn(0, isoPresets.lastIndex)
                 cameraController.updateManualSettings(ms.copy(isManualExposure = true, iso = isoPresets[idx]))
             }
             ProParamTab.SHUTTER -> {
+                if (!supportsManual) {
+                    showEphemeralBanner("Obturador manual no soportado por este sensor")
+                    return
+                }
                 val idx = (norm * (shutterPresets.size - 1)).roundToInt().coerceIn(0, shutterPresets.lastIndex)
                 cameraController.updateManualSettings(ms.copy(isManualExposure = true, shutterNs = shutterPresets[idx].second))
             }
@@ -1239,7 +1275,11 @@ class MainActivity : Activity(), SensorEventListener {
                 cameraController.updateManualSettings(ms.copy(wbPreset = all[idx]))
             }
             ProParamTab.MF -> {
-                val maxD = cameraController.getPrimaryLensDescriptor()?.minFocusDistance?.coerceAtLeast(8f) ?: 10f
+                if (!supportsMf) {
+                    showEphemeralBanner("Enfoque manual no disponible (lente de foco fijo)")
+                    return
+                }
+                val maxD = descA?.minFocusDistance?.coerceAtLeast(1f) ?: 10f
                 val diopters = norm * maxD
                 compositor.focusPeakingEnabled = true
                 cameraController.updateManualSettings(ms.copy(isManualFocus = true, focusDiopters = diopters))
@@ -1266,18 +1306,40 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun refreshProPanelUi() {
         val ms = cameraController.manualSettings
+        val descA = cameraController.getPrimaryLensDescriptor()
+        val supportsManual = descA?.supportsManualSensor ?: true
+        val supportsMf = (descA?.minFocusDistance ?: 0f) > 0f
+
         proTabViews[ProParamTab.EV]?.second?.text = if (abs(ms.evCompensationSteps) < 0.05f) "0.0" else "%+.1f".format(ms.evCompensationSteps)
-        proTabViews[ProParamTab.ISO]?.second?.text = if (ms.isManualExposure) "${ms.iso}" else "AUTO"
+        proTabViews[ProParamTab.ISO]?.second?.text = when {
+            !supportsManual -> "N/A"
+            ms.isManualExposure -> "${ms.iso}"
+            else -> "AUTO"
+        }
         val shLabel = shutterPresets.firstOrNull { it.second == ms.shutterNs }?.first ?: "1/60"
-        proTabViews[ProParamTab.SHUTTER]?.second?.text = if (ms.isManualExposure) shLabel else "AUTO"
+        proTabViews[ProParamTab.SHUTTER]?.second?.text = when {
+            !supportsManual -> "N/A"
+            ms.isManualExposure -> shLabel
+            else -> "AUTO"
+        }
         proTabViews[ProParamTab.WB]?.second?.text = ms.wbPreset.shortLabel
-        proTabViews[ProParamTab.MF]?.second?.text = if (ms.isManualFocus) "${"%.1f".format(ms.focusDiopters)}D" else "AF-C"
+        proTabViews[ProParamTab.MF]?.second?.text = when {
+            !supportsMf -> "FIJO"
+            ms.isManualFocus -> "${"%.1f".format(ms.focusDiopters)}D"
+            else -> "AF-C"
+        }
         proTabViews[ProParamTab.LOCK]?.second?.text = if (ms.aeAfLocked) "ON" else "OFF"
 
         for ((tab, pair) in proTabViews) {
             val (cell, valTv) = pair
             val isSelected = tab == activeProTab
-            val isModified = when (tab) {
+            val isSupported = when (tab) {
+                ProParamTab.ISO, ProParamTab.SHUTTER -> supportsManual
+                ProParamTab.MF -> supportsMf
+                else -> true
+            }
+            cell.alpha = if (isSupported) 1f else 0.45f
+            val isModified = isSupported && when (tab) {
                 ProParamTab.EV -> abs(ms.evCompensationSteps) >= 0.05f
                 ProParamTab.ISO, ProParamTab.SHUTTER -> ms.isManualExposure
                 ProParamTab.WB -> ms.wbPreset != WhiteBalancePreset.AUTO
@@ -1311,12 +1373,22 @@ class MainActivity : Activity(), SensorEventListener {
             ProParamTab.ISO -> {
                 val idx = isoPresets.indexOf(ms.iso).coerceAtLeast(0)
                 val p = idx.toFloat() / isoPresets.lastIndex.toFloat()
-                proDialView.configure(p, isoPresets.lastIndex, if (ms.isManualExposure) "ISO ${ms.iso}" else "ISO AUTO", ms.isManualExposure)
+                val lbl = when {
+                    !supportsManual -> "ISO NO SOPORTADO POR SENSOR"
+                    ms.isManualExposure -> "ISO ${ms.iso}"
+                    else -> "ISO AUTO"
+                }
+                proDialView.configure(p, isoPresets.lastIndex, lbl, supportsManual && ms.isManualExposure)
             }
             ProParamTab.SHUTTER -> {
                 val idx = shutterPresets.indexOfFirst { it.second == ms.shutterNs }.let { if (it < 0) 6 else it }
                 val p = idx.toFloat() / shutterPresets.lastIndex.toFloat()
-                proDialView.configure(p, shutterPresets.lastIndex, if (ms.isManualExposure) "S ${shutterPresets[idx].first}s" else "S AUTO", ms.isManualExposure)
+                val lbl = when {
+                    !supportsManual -> "OBTURADOR NO SOPORTADO"
+                    ms.isManualExposure -> "S ${shutterPresets[idx].first}s"
+                    else -> "S AUTO"
+                }
+                proDialView.configure(p, shutterPresets.lastIndex, lbl, supportsManual && ms.isManualExposure)
             }
             ProParamTab.WB -> {
                 val all = WhiteBalancePreset.values()
@@ -1324,9 +1396,14 @@ class MainActivity : Activity(), SensorEventListener {
                 proDialView.configure(p, all.lastIndex, ms.wbPreset.label, ms.wbPreset != WhiteBalancePreset.AUTO)
             }
             ProParamTab.MF -> {
-                val maxD = cameraController.getPrimaryLensDescriptor()?.minFocusDistance?.coerceAtLeast(8f) ?: 10f
-                val p = (ms.focusDiopters / maxD).coerceIn(0f, 1f)
-                proDialView.configure(p, 32, if (ms.isManualFocus) "MF ${"%.1f".format(ms.focusDiopters)}D (∞ ↔ Macro)" else "PDAF CONTINUO", ms.isManualFocus)
+                val maxD = descA?.minFocusDistance?.coerceAtLeast(1f) ?: 10f
+                val p = if (supportsMf) (ms.focusDiopters / maxD).coerceIn(0f, 1f) else 0f
+                val lbl = when {
+                    !supportsMf -> "LENTE DE FOCO FIJO"
+                    ms.isManualFocus -> "MF ${"%.1f".format(ms.focusDiopters)}D (∞ ↔ Macro)"
+                    else -> "PDAF CONTINUO"
+                }
+                proDialView.configure(p, 32, lbl, supportsMf && ms.isManualFocus)
             }
             ProParamTab.LOCK -> Unit
         }
@@ -1406,8 +1483,8 @@ class MainActivity : Activity(), SensorEventListener {
                         compositor.pipScale = (compositor.pipScale * factor).coerceIn(0.20f, 0.46f)
                     } else {
                         val base = if (controlSecondaryZoom) cameraController.zoomRatioB else cameraController.zoomRatioA
-                        val maxZ = if (controlSecondaryZoom) 10f else cameraController.getMaxZoomA()
-                        val minZ = if (controlSecondaryZoom) 1f else cameraController.getMinZoomA()
+                        val maxZ = if (controlSecondaryZoom) cameraController.getMaxZoomB() else cameraController.getMaxZoomA()
+                        val minZ = if (controlSecondaryZoom) cameraController.getMinZoomB() else cameraController.getMinZoomA()
                         val next = (base * factor).coerceIn(minZ, maxZ)
                         applySelectedZoom(next)
                         if (!proPanelVisible) {
@@ -1438,8 +1515,9 @@ class MainActivity : Activity(), SensorEventListener {
                     draggingEvSun = false
                     startEv = cameraController.manualSettings.evCompensationSteps
 
-                    val halfW = compositor.pipScale * 0.56f
-                    val halfH = compositor.pipScale * 0.72f
+                    val (exactHalfW, exactHalfH) = compositor.computePipNormalizedHalfSize(vw, vh)
+                    val halfW = exactHalfW * 1.12f
+                    val halfH = exactHalfH * 1.12f
                     draggingPip = compositor.dualActive &&
                         compositor.layoutMode == DualLayoutMode.PIP &&
                         abs(nx - compositor.pipNormX) <= halfW &&
@@ -1536,7 +1614,8 @@ class MainActivity : Activity(), SensorEventListener {
         val vh = previewTextureView.height.coerceAtLeast(1)
         val pipCenterX = (compositor.pipNormX * vw).toInt()
         val pipCenterY = (compositor.pipNormY * vh).toInt()
-        val pipHalfH = (vw * compositor.pipScale * 0.72f).toInt()
+        val (_, pipHalfHNorm) = compositor.computePipNormalizedHalfSize(vw.toFloat(), vh.toFloat())
+        val pipHalfH = (pipHalfHNorm * vh).toInt()
 
         pipContextPill.visibility = View.VISIBLE
         pipContextPill.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
@@ -1590,7 +1669,9 @@ class MainActivity : Activity(), SensorEventListener {
                 outputFormat = outputFormat,
                 bitrateMbps = cameraController.manualSettings.bitrateMbps,
                 orientationHintDegrees = (deviceOrientationDegrees - 90 + 360) % 360,
-                filePrefix = cameraController.hardwareProfile?.filePrefix ?: "15TPro"
+                filePrefix = cameraController.hardwareProfile?.filePrefix ?: "15TPro",
+                isCamAFront = compositor.camAIsFront,
+                isCamBFront = compositor.camBIsFront
             )
             uiHandler.post(timerRunnable)
         }
@@ -1631,19 +1712,62 @@ class MainActivity : Activity(), SensorEventListener {
             badgeText = profile?.watermarkBadge ?: "15T"
         )
         val filePrefix = profile?.filePrefix ?: "15TPro"
-        compositor.requestSnapshot(meta) { bmp ->
-            if (bmp != null) {
-                val item = videoRecorder.saveSnapshotBitmap(bmp, filePrefix)
-                uiHandler.post {
-                    if (item != null) {
-                        recentSavedItems.add(0, item)
-                        refreshGalleryThumbnail()
-                        if (!ms.rawDngEnabled) {
-                            showEphemeralBanner("Foto JPG guardada")
+        val captureGlSnapshot = {
+            compositor.requestSnapshot(meta) { bmp ->
+                if (bmp != null) {
+                    val item = videoRecorder.saveSnapshotBitmap(bmp, filePrefix)
+                    uiHandler.post {
+                        if (item != null) {
+                            recentSavedItems.add(0, item)
+                            refreshGalleryThumbnail()
+                            if (!ms.rawDngEnabled) {
+                                showEphemeralBanner("Foto JPG guardada")
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // In single-camera mode with clean Neutral profile (no live GPU filter/beauty/Super Moon),
+        // capture native full sensor resolution JPEG via Camera2 ImageReader; fall back to GL snapshot otherwise.
+        val useNativeJpeg = !compositor.dualActive &&
+            !cameraController.activeIsHighSpeed &&
+            compositor.colorProfile == LeicaColorProfile.NATURAL &&
+            ms.beautyStrength <= 0.01f &&
+            !ms.superMoonMode
+
+        if (useNativeJpeg) {
+            val forceVerticalFrontPhoto = isFront && (deviceOrientationDegrees == 0 || deviceOrientationDegrees == 180)
+            cameraController.captureHighResJpeg(
+                deviceOrientationDegrees = deviceOrientationDegrees,
+                onCaptured = { jpegBytes ->
+                    thread(isDaemon = true) {
+                        val item = videoRecorder.saveJpegBytes(
+                            jpegBytes = jpegBytes,
+                            frameMeta = meta,
+                            forceVerticalPortrait = forceVerticalFrontPhoto,
+                            filePrefix = filePrefix
+                        )
+                        uiHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                if (item != null) {
+                                    recentSavedItems.add(0, item)
+                                    refreshGalleryThumbnail()
+                                    if (!ms.rawDngEnabled) {
+                                        showEphemeralBanner("Foto HD nativa guardada")
+                                    }
+                                } else {
+                                    captureGlSnapshot()
+                                }
+                            }
+                        }
+                    }
+                },
+                onFallback = { captureGlSnapshot() }
+            )
+        } else {
+            captureGlSnapshot()
         }
 
         // Parallel real hardware 12/14-bit RAW DNG capture when enabled!
@@ -1797,10 +1921,23 @@ class MainActivity : Activity(), SensorEventListener {
                     monitorOverlay.invalidate()
                     refreshTopAndBottomUi()
                 },
+                getCapabilities = {
+                    val desc = cameraController.getPrimaryLensDescriptor()
+                    LiquidBottomSheetController.HardwareCapabilities(
+                        supportsRaw = desc?.supportsRaw ?: false,
+                        supportsHlg10 = desc?.supportsHlg10 ?: false,
+                        supports8k = desc?.supports8kVideo ?: false,
+                        supports4k120 = desc?.supports4k120 ?: false,
+                        supportsHighSpeed120 = desc?.supportsHighSpeed120 ?: false,
+                        supportsTorch = (desc?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK) == CameraCharacteristics.LENS_FACING_BACK
+                    )
+                },
                 getHwReport = {
                     val profile = cameraController.hardwareProfile ?: profiler.inspectHardware()
                     val base = profiler.formatDiagnosticReport(profile)
-                    "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Formato activo: ${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
+                    val hsState = if (cameraController.activeIsHighSpeed) "High-Speed (${cameraController.activeAchievedFps}fps)" else "Regular (${cameraController.activeAchievedFps}fps)"
+                    val dualState = if (cameraController.isDualHardwareSupported) "Disponible" else "No soportado (Modo Único)"
+                    "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Sesión activa: $hsState · Dual: $dualState\n• Formato activo: ${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
                 }
             )
         )
@@ -1817,8 +1954,8 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun syncZoomRulerFromController() {
         val z = if (controlSecondaryZoom) cameraController.zoomRatioB else cameraController.zoomRatioA
-        val minZ = if (controlSecondaryZoom) 1.0f else cameraController.getMinZoomA()
-        val maxZ = if (controlSecondaryZoom) 10.0f else cameraController.getMaxZoomA()
+        val minZ = if (controlSecondaryZoom) cameraController.getMinZoomB() else cameraController.getMinZoomA()
+        val maxZ = if (controlSecondaryZoom) cameraController.getMaxZoomB() else cameraController.getMaxZoomA()
         zoomRulerView.setZoomBounds(minZ, maxZ)
         zoomRulerView.setZoomExternal(z)
     }
@@ -2047,11 +2184,26 @@ class MainActivity : Activity(), SensorEventListener {
             monitorOverlay.postInvalidateOnAnimation()
         }
 
-        deviceOrientationDegrees = when {
-            abs(gx) > abs(gy) && gx > 3f -> 0
-            abs(gx) > abs(gy) && gx < -3f -> 180
-            gy < -3f -> 270
-            else -> 90
+        // Hysteresis prevents jitter near 45° or when phone lies flat on a table
+        val nextOrient = when {
+            abs(gx) > abs(gy) * 1.25f && gx > 4.2f -> 0    // Landscape-Left
+            abs(gx) > abs(gy) * 1.25f && gx < -4.2f -> 180 // Landscape-Right
+            abs(gy) > abs(gx) * 1.25f && gy < -4.2f -> 270 // Upside-down portrait
+            abs(gy) > abs(gx) * 1.25f && gy > 4.2f -> 90   // Normal upright portrait
+            else -> deviceOrientationDegrees
+        }
+        if (nextOrient != deviceOrientationDegrees) {
+            deviceOrientationDegrees = nextOrient
+            if (::compositor.isInitialized) {
+                compositor.deviceOrientationDegrees = nextOrient
+            }
+            if (::monitorOverlay.isInitialized) {
+                monitorOverlay.deviceOrientationDegrees = nextOrient
+                monitorOverlay.showFrontVerticalGuide =
+                    (cameraController.sessionMode == CameraSessionMode.SINGLE_PRO_FRONT) &&
+                    (nextOrient == 0 || nextOrient == 180)
+                monitorOverlay.postInvalidateOnAnimation()
+            }
         }
     }
 

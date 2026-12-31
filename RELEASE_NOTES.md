@@ -1,47 +1,35 @@
-# LeicaDual 15T Pro v3.0.0 — Pro Cinema Formats, RAW DNG, 8K/4K120, Beauty, Super Moon & 0.6x Fix
+# LeicaDual 15T Pro v3.1.0 — Universal Android Compatibility, Vertical Front Lock (Horizontal Left/Right) & Native HD JPEG
 
-> **English & Español**
-
----
-
-### English — What's New in `v3.0.0`
-- **Fixed Blurry `0.6x` Ultra-Wide Focus on Main Rear Camera**:
-  - Detected physical sub-lens transitions (`< 0.95x` Ultra-Wide `ID 3`, `1x` Main `ID 2`, `>= 4.6x` Telephoto `ID 4`), disabled incompatible `LENS_OIS=ON` on non-OIS ultra-wide `ID 3`, cleared stale `1x` AF/AE metering regions & manual diopters on lens switch, enabled optical `DISTORTION_CORRECTION_MODE` + `EDGE_MODE` sharpness, and added a 240 ms focus convergence verification check.
-- **Additional Video Output Formats & Studio Master Quality (All Resolutions Applied to Every Format)**:
-  - **`MP4 Estándar`**: Universal HEVC H.265 / AVC H.264 + AAC 160 kbps.
-  - **`MP4 Master Pro`**: Maximum quality — HEVC 10-bit / Intra-rich short-GOP (`I_FRAME_INTERVAL = 0`) up to **200 Mbps** + AAC **320 kbps** 48 kHz.
-  - **`WebM (VP9 + Opus)`**: Native `MUXER_OUTPUT_WEBM` container (`.webm`) with VP9 video + Opus 256 kbps audio and full resolution/FPS ladder matching MP4.
-- **Full Resolution & Frame Rate Matrix (`720p30` · `1080p30` · `1080p60` · `4K30` · `4K60` · `4K120` · `8K30`)**:
-  - Applied directly to whichever video output format (`MP4`, `MP4 Master`, `WebM`) is selected, with automatic landscape-8K (`7680×4320`) / hardware fallback negotiation so recording never crashes.
-- **True Hardware `RAW (.dng)` Photo Capture**:
-  - Uses `ImageFormat.RAW_SENSOR` + native `DngCreator` on `LEVEL_3` sensors to save genuine 12/14-bit **`.dng`** files (`DCIM/HyperDualCam`) alongside instant Leica-framed JPEGs.
-- **Visual Thumbnail Previews in Quick Gallery**:
-  - Every saved `MP4`, `MASTER`, `WEBM`, `JPG`, and `RAW DNG` capture displays a real cached visual thumbnail, format badge, and video duration before opening in the built-in `MediaPreviewActivity`.
-- **100% Free-Floating Front Camera PiP**:
-  - Drag the front PiP smoothly anywhere on screen (no forced corner snap-back) during preview, photo, or live video recording while all UI buttons stay completely clear and responsive above the preview layer.
-- **11 Live GLSL Filters (5 Leica + 6 Normal/Cinema) + Real-Time GPU Beauty Mode**:
-  - Upgraded 3-tab translucent strip: **Filtros Leica** (`VIV · AUT · B&W · SEP · BLU`), **Filtros Normales** (`STD · NAT+ · GOLD · COOL · T&O · LOG`), and **Modo Belleza** (edge-preserving YCbCr bilateral skin smoothing with `0–100%` slider and `Solo Frontal` / `Ambas Cámaras` target).
-- **Dedicated `Súper Luna` Mode (`10x · 30x · 60x · 100x`)**:
-  - Automatically configures `ID 5` ultra-zoom, Looney-11 lunar exposure (`ISO 100`, `1/250s`), optical infinity manual focus (`0.0D`), Pure OIS, lunar targeting sight, and GPU crater micro-contrast + deep-sky black-level denoise.
+> **English & Español · Free & Open-Source Software created by [zhankyou](https://github.com/zhankyou) & Pecorine**
 
 ---
 
-### Español — Novedades en `v3.0.0`
-- **Corregida la borrosidad en `0.6x` (Ultra Gran Angular) de la cámara principal**:
-  - Al cruzar el umbral físico `< 0.95x` hacia el sub-lente ultra gran angular **`ID 3 (15mm)`** (que no tiene OIS), ahora desactiva `LENS_OIS=ON` específicamente en `0.6x`, limpia regiones AF/AE y dioptrías heredadas de `1x`, activa `DISTORTION_CORRECTION_MODE` + nitidez de bordes (`EDGE_MODE`) y verifica convergencia de enfoque a los 240 ms.
-- **Nuevos formatos de salida de video y calidad Master (con todas las resoluciones aplicadas a cada formato)**:
-  - **`MP4 Estándar`**: H.265 / H.264 universal + AAC 160 kbps.
-  - **`MP4 Master Pro`**: Máxima calidad real — HEVC Intra-rich (`I_FRAME_INTERVAL = 0`) hasta **200 Mbps** + audio AAC **320 kbps** 48 kHz.
-  - **`WebM (VP9 + Opus)`**: Contenedor nativo `.webm` (`MUXER_OUTPUT_WEBM`) con video VP9 + audio Opus 256 kbps respetando las mismas resoluciones y FPS elegidos.
-- **Matriz completa de Resoluciones y FPS (`720p30` · `1080p30` · `1080p60` · `4K30` · `4K60` · `4K120` · `8K30`)**:
-  - Aplicada al formato de salida activo (`MP4`, `MP4 Master` o `WebM`), con negociación inteligente de buffer 8K (`7680×4320`) y degradación segura si el hardware limita una instancia.
-- **Captura real de fotos `RAW (.dng)`**:
-  - Usa `ImageFormat.RAW_SENSOR` + `DngCreator` en tus sensores `LEVEL_3` para guardar archivos **`.dng`** de 12/14 bits en `DCIM/HyperDualCam` junto con el JPEG instantáneo.
-- **Galería Rápida con Previsualización Visual (Miniaturas Reales)**:
-  - Muestra miniaturas reales con caché LRU, etiqueta de formato (`MP4` / `MASTER` / `WEBM` / `RAW` / `JPG`) y duración antes de abrir el archivo exacto en `MediaPreviewActivity`.
-- **Cámara frontal PiP 100% libre en toda la pantalla**:
-  - Mueve el PiP libremente a cualquier posición de la pantalla al grabar o tomar fotos (sin rebote forzado a esquinas) sin interferir con ningún botón de la interfaz.
-- **11 Filtros en GPU (5 Leica + 6 Normales/Cine) + Modo Belleza en Tiempo Real**:
-  - Barra translúcida de 3 pestañas: **Filtros Leica** (`VIV · AUT · B&W · SEP · BLU`), **Filtros Normales** (`STD · NAT+ · GOLD · COOL · T&O · LOG`) y **Modo Belleza** (suavizado bilateral selectivo de piel que mantiene ojos y cabello nítidos, con deslizador `0–100%` y selector `Solo Frontal` / `Ambas`).
-- **Modo `Súper Luna` (`10x · 30x · 60x · 100x`)**:
-  - Configura automáticamente la óptica `ID 5` (100x), exposición lunar Looney-11 (`ISO 100`, `1/250s`), enfoque al infinito (`0.0D`), OIS puro, mira lunar y shader de microcontraste de cráteres + cielo negro limpio.
+### English — What's New in `v3.1.0`
+- **Vertical Front Camera Lock When Phone Is Held Horizontally (Left or Right)**:
+  - Holding the phone horizontally to the **left** or **right** keeps the **Front Camera PiP** visually vertical (`1:1.38` portrait) inside the live preview and Combined landscape video, while the standalone **`Frontal B` (`9:16`)** and **`Pro Única: Frontal`** videos & photos always record upright in vertical `9:16` via OpenGL ES counter-rotation (`90° CCW` / `90° CW`) with distortion-free center-crop and gravity hysteresis.
+- **Universal Compatibility Upgrades for Non-Xiaomi / Non-Leica Android 10–16 Devices** (Samsung Galaxy, Google Pixel, OnePlus, Motorola, Vivo, Sony, Honor, etc.):
+  1. **Fixed Silent Recordings on Non-Xiaomi HALs**: Cleanly stops and releases the VU meter `AudioRecord` before starting video capture (with automatic `CAMCORDER → MIC` fallback), preventing dual-`AudioRecord` conflicts on Samsung, Motorola, and Android 10–12 devices.
+  2. **Android 10 (API 29) Zoom Support**: Added `SCALER_CROP_REGION` zoom fallback for API 29 devices where `CONTROL_ZOOM_RATIO` (API 30+) is unavailable.
+  3. **True `CameraConstrainedHighSpeedCaptureSession` for `4K120` / `120fps`**: Automatically negotiates `SESSION_HIGH_SPEED` + `setRepeatingBurst` on Snapdragon, Exynos, and Tensor HALs with safe fallback to `SESSION_REGULAR`.
+  4. **Clean Fallback on Non-Concurrent Devices**: Detects HAL camera eviction (`onDisconnected`) and non-concurrent chipsets, transitioning cleanly to `Pro Única` rear mode without black screens.
+  5. **Hardware-Aware Pro UI & Real Secondary Zoom Bounds**: Automatically flags unsupported `RAW DNG`, `HLG 10-bit`, `ISO/Shutter` manual sensor controls, and fixed-focus lenses (`FIJO` / `N/A`), and uses real `descriptorB.minZoom..maxZoom` for Camera B.
+  6. **Dynamic Multi-Lens Sub-Sensor Thresholds**: Replaces fixed `5x` thresholds with dynamic focal-ratio detection supporting `0.5x/0.6x` Ultra-Wide and `2x / 3x / 5x / 10x` telephotos across all OEMs, plus dynamic Master Lens focal ratios.
+  7. **Native Sensor-Resolution HD JPEG Capture & Fixed 8K Landscape Fallback**: Uses Camera2 `ImageReader(JPEG)` (up to ~12–16 MP) in clean single-camera Neutral mode, rotates horizontal GL snapshots upright before stamping the EXIF frame, and synchronizes 90° GL buffer rotation when 8K falls back to `7680×4320`.
+- **Multi-Layer Open-Source Authorship & Free-Software Provenance Seal**:
+  - Embedded verifiable non-intrusive attribution to **Pecorine & [zhankyou](https://github.com/zhankyou)** (100% free & open-source / Not For Sale) across distributed bytecode shards (SHA-256 verified), `AndroidManifest`, `resources.arsc`, `META-INF`, `assets`, `BuildConfig`, and the RSA-4096 X.509 APK signing certificate.
+
+---
+
+### Español — Novedades en `v3.1.0`
+- **Cámara Frontal Siempre Vertical en Horizontal (Izquierda o Derecha)**:
+  - Al colocar el celular en horizontal hacia la **izquierda** o hacia la **derecha**, la ventana **PiP frontal** conserva formato vertical (`1:1.38`) tanto en la vista previa como en el video Combinado, y los videos **`Frontal B` (9:16)** y **`Pro Única: Frontal`** (y fotos frontales) siempre se graban en **vertical derecho (9:16)** mediante contrarrotación GPU (`90° CCW` / `90° CW`), recorte proporcional sin estiramiento e histéresis del sensor de gravedad.
+- **7 Mejoras de Compatibilidad Universal para Dispositivos NO Xiaomi / NO Leica** (Samsung, Pixel, OnePlus, Motorola, Vivo, Sony, Honor, Android 10–16):
+  1. **Audio confiable sin videos mudos**: Detiene y libera el `AudioRecord` del vúmetro antes de iniciar la grabación (con respaldo automático `CAMCORDER → MIC`), eliminando fallos de audio en Samsung, Motorola y Android 10–12.
+  2. **Zoom real en Android 10 (API 29)**: Respaldo automático con `SCALER_CROP_REGION` para equipos sin `CONTROL_ZOOM_RATIO`.
+  3. **Soporte `CameraConstrainedHighSpeedCaptureSession` (`4K120` / `120fps`)**: Negocia `SESSION_HIGH_SPEED` con `setRepeatingBurst` en equipos Snapdragon/Exynos/Tensor y degrada de forma segura si el HAL no lo admite.
+  4. **Fallback limpio en celulares sin cámara dual concurrente**: Si el HAL rechaza la segunda cámara o cierra la trasera, pasa automáticamente a `Pro Única` sin pantallas negras.
+  5. **UI adaptada a capacidades reales del sensor y zoom real de Cám B**: Muestra `N/A` o `FIJO` en controles no soportados (`RAW`, `HLG10`, `ISO/S`, `MF`) y usa `minZoom..maxZoom` real de la cámara secundaria.
+  6. **Umbrales dinámicos de sub-lentes y Master Lens**: Detecta automáticamente telefotos `2x`, `3x`, `5x` y `10x` de cualquier marca y ajusta los presets focales según la lente principal real.
+  7. **Fotos JPEG a resolución nativa del sensor y corrección de orientación 8K**: Usa `ImageReader(JPEG)` (hasta ~12–16 MP) en modo único Neutro, corrige la orientación de fotos horizontales con marco EXIF y sincroniza la rotación GL 90° en fallback 8K apaisado (`7680×4320`).
+- **Sello Oculto Multicapa de Autoría Libre (Sin afectar al usuario)**:
+  - Crédito verificable y no intrusivo a **Pecorine y [zhankyou](https://github.com/zhankyou)** (APK 100% libre y gratuito) integrado en fragmentos distribuidos verificados con SHA-256, `AndroidManifest`, `resources.arsc`, `META-INF`, `assets`, `BuildConfig` y el certificado X.509 RSA-4096 de firma del APK.

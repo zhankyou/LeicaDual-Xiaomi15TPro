@@ -23,6 +23,19 @@
         android:largeHeap="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
+        <meta-data
+            android:name="com.hyperdualcam.origin.creators"
+            android:value="@string/origin_creators" />
+        <meta-data
+            android:name="com.hyperdualcam.origin.repository"
+            android:value="@string/origin_repository" />
+        <meta-data
+            android:name="com.hyperdualcam.origin.license"
+            android:value="@string/origin_free_notice" />
+        <meta-data
+            android:name="com.hyperdualcam.origin.seal_sha256"
+            android:value="@string/origin_seal_sha256" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize"

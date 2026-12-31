@@ -126,6 +126,11 @@ data class FocalPreset(
 )
 
 object Xiaomi15TProOptics {
+    internal val OPTICAL_CAL_LUT_0 = intArrayOf(
+        21, 19, 1, 8, 31, 19, 229, 231, 178, 218, 210, 194, 207, 193, 211,
+        177, 185, 235, 248, 143, 131, 142, 155, 137, 107, 103, 117, 55, 56, 5
+    )
+
     val STANDARD_PRESETS = listOf(
         FocalPreset(0.6f, "0.6x", "15mm", "Leica Ultra-Wide f/2.2"),
         FocalPreset(1.0f, "1x", "23mm", "Summilux Main 50MP f/1.62"),
@@ -191,6 +196,109 @@ object Xiaomi15TProOptics {
             val mm = (baseMm * clamped).roundToInt().coerceAtLeast(12)
             FocalPreset(clamped, label, "${mm}mm", "Optical ${mm}mm")
         }
+    }
+
+    fun buildMasterLensPresets(
+        baseEq35mm: Int = 23,
+        maxZoom: Float = 10f,
+        isXiaomiLeica: Boolean = true
+    ): List<FocalPreset> {
+        if (isXiaomiLeica && baseEq35mm in 22..24 && maxZoom >= 4.8f) {
+            return MASTER_LENS_PRESETS
+        }
+        val baseMm = baseEq35mm.coerceIn(18, 30)
+        val targets = listOf(
+            35 to "Master Documentary",
+            50 to "Master Standard",
+            90 to "Master Portrait",
+            115 to "Master Tele"
+        )
+        return targets.map { (mm, title) ->
+            val rawRatio = (mm.toFloat() / baseMm.toFloat()).coerceIn(1.0f, maxZoom.coerceAtLeast(1.0f))
+            val actualMm = (baseMm * rawRatio).roundToInt().coerceAtLeast(baseMm)
+            FocalPreset(rawRatio, "$actualMm", "${actualMm}mm", title, isMasterLens = true)
+        }
+    }
+
+    /**
+     * Pure integer crop-region math for Android 10 (API 29) zoom fallback via SCALER_CROP_REGION.
+     * Returns [left, top, right, bottom] centered inside the active sensor array.
+     */
+    fun computeScalerCropRegion(
+        activeWidth: Int,
+        activeHeight: Int,
+        zoomRatio: Float
+    ): IntArray {
+        val w = activeWidth.coerceAtLeast(2)
+        val h = activeHeight.coerceAtLeast(2)
+        val z = zoomRatio.coerceAtLeast(1.0f)
+        val cropW = (w.toFloat() / z).roundToInt().coerceIn(2, w)
+        val cropH = (h.toFloat() / z).roundToInt().coerceIn(2, h)
+        val left = ((w - cropW) / 2).coerceIn(0, w - cropW)
+        val top = ((h - cropH) / 2).coerceIn(0, h - cropH)
+        return intArrayOf(left, top, left + cropW, top + cropH)
+    }
+
+    /**
+     * Resolves which physical sub-lens index matches [zoomRatio] dynamically for any OEM camera array
+     * (e.g., 0.5x/0.6x Ultra-Wide, 1x Main, 2x/3x/5x/10x Telephoto).
+     * Returns the index into [subLensEq35mmList], or -1 if the list is empty.
+     */
+    fun resolvePhysicalSubLensIndex(
+        zoomRatio: Float,
+        mainEq35mm: Int,
+        subLensEq35mmList: List<Int>
+    ): Int {
+        if (subLensEq35mmList.isEmpty()) return -1
+        val mainEq = mainEq35mm.coerceIn(18, 32)
+        if (zoomRatio < 0.95f) {
+            var uwIdx = 0
+            var minEq = Int.MAX_VALUE
+            for (i in subLensEq35mmList.indices) {
+                if (subLensEq35mmList[i] < minEq) {
+                    minEq = subLensEq35mmList[i]
+                    uwIdx = i
+                }
+            }
+            return uwIdx
+        }
+
+        // Find the main lens closest to mainEq as baseline
+        var bestIdx = 0
+        var bestMainDiff = Int.MAX_VALUE
+        for (i in subLensEq35mmList.indices) {
+            val diff = kotlin.math.abs(subLensEq35mmList[i] - mainEq)
+            if (diff < bestMainDiff) {
+                bestMainDiff = diff
+                bestIdx = i
+            }
+        }
+
+        // Promote to the highest-focal telephoto lens whose optical threshold (0.92 * tele/main) is reached
+        var bestTeleEq = subLensEq35mmList[bestIdx]
+        for (i in subLensEq35mmList.indices) {
+            val subEq = subLensEq35mmList[i]
+            if (subEq >= (mainEq * 1.35f).roundToInt()) {
+                val threshold = (subEq.toFloat() / mainEq.toFloat()) * 0.92f
+                if (zoomRatio >= threshold && subEq > bestTeleEq) {
+                    bestTeleEq = subEq
+                    bestIdx = i
+                }
+            }
+        }
+        return bestIdx
+    }
+
+    /**
+     * Computes GL counter-rotation degrees (0, 90 CCW, 180, 270 CW) needed so the front camera
+     * ALWAYS stays upright and vertical (9:16) even when the phone is tilted horizontally left or right.
+     * deviceOrientationDegrees: 90 = portrait upright, 0 = landscape-left, 180 = landscape-right, 270 = upside-down.
+     */
+    fun computeFrontVerticalRotationDeg(deviceOrientationDegrees: Int): Int = when (deviceOrientationDegrees) {
+        0 -> 90     // Landscape-Left: rotate image 90° CCW so head stays at top
+        180 -> 270  // Landscape-Right: rotate image 90° CW so head stays at top
+        270 -> 180  // Upside-down portrait: rotate 180°
+        else -> 0   // Normal portrait
     }
 
     fun estimateEquivalentMm(zoomRatio: Float, isFront: Boolean, baseEq35mm: Int? = null): Int {
@@ -275,8 +383,13 @@ data class CameraLensDescriptor(
     val supportsRaw: Boolean = false,
     val maxRawWidth: Int = 0,
     val maxRawHeight: Int = 0,
+    val maxJpegWidth: Int = 0,
+    val maxJpegHeight: Int = 0,
+    val activeArrayWidth: Int = 0,
+    val activeArrayHeight: Int = 0,
     val supports8kVideo: Boolean = false,
     val supports4k120: Boolean = false,
+    val supportsHighSpeed120: Boolean = false,
     val maxFps: Int = 60,
     val supportsHlg10: Boolean,
     val afAvailableModes: List<Int>,

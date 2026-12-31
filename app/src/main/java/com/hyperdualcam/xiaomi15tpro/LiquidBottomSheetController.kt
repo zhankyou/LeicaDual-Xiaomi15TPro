@@ -548,7 +548,17 @@ class LiquidBottomSheetController(
         val updateManual: (ManualProSettings, Boolean) -> Unit,
         val getMonitors: () -> MonitorToggleState,
         val updateMonitors: (MonitorToggleState) -> Unit,
+        val getCapabilities: () -> HardwareCapabilities,
         val getHwReport: () -> String
+    )
+
+    data class HardwareCapabilities(
+        val supportsRaw: Boolean = true,
+        val supportsHlg10: Boolean = true,
+        val supports8k: Boolean = true,
+        val supports4k120: Boolean = true,
+        val supportsHighSpeed120: Boolean = false,
+        val supportsTorch: Boolean = true
     )
 
     data class MonitorToggleState(
@@ -687,6 +697,8 @@ class LiquidBottomSheetController(
         )
         col.addView(formatDetail)
 
+        val caps = cb.getCapabilities()
+
         // Section 2: Full Resolution & FPS Matrix (720p30, 1080p30/60, 4K30/60/120, 8K30)
         sectionTitle("Resolución y FPS (Aplicada al Formato)")
         val qualityRefreshers = mutableListOf<() -> Unit>()
@@ -701,11 +713,17 @@ class LiquidBottomSheetController(
             onPick = cb.setQuality,
             externalRefreshers = qualityRefreshers
         )
+        val label4k120 = when {
+            caps.supports4k120 -> "4K120 Pro"
+            caps.supportsHighSpeed120 -> "120fps HS"
+            else -> "4K120 (Auto)"
+        }
+        val label8k = if (caps.supports8k) "8K30 Pro" else "8K (Auto)"
         addSegmentedBar(
             items = listOf(
                 VideoQualityPreset.UHD_4K_60 to "4K60 Pro",
-                VideoQualityPreset.UHD_4K_120 to "4K120 Pro",
-                VideoQualityPreset.UHD_8K_30 to "8K30 Pro"
+                VideoQualityPreset.UHD_4K_120 to label4k120,
+                VideoQualityPreset.UHD_8K_30 to label8k
             ),
             selected = cb.getQuality,
             onPick = cb.setQuality,
@@ -766,16 +784,23 @@ class LiquidBottomSheetController(
         // Section 6: RAW DNG, Flash, HDR HLG10 & EXIF Frame
         sectionTitle("Foto RAW, Luz y Marco Óptico")
         val hwRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        fun addQuickToggle(label: String, isOn: () -> Boolean, onToggle: () -> Unit) {
+        fun addQuickToggle(
+            label: String,
+            supported: Boolean = true,
+            unsupportedReason: String = "",
+            isOn: () -> Boolean,
+            onToggle: () -> Unit
+        ) {
             val tv = TextView(context).apply {
-                text = label
+                text = if (supported) label else "$label (N/A)"
                 gravity = Gravity.CENTER
-                textSize = 10.5f
+                textSize = 10.2f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 setPadding(dp(4), dp(9), dp(4), dp(9))
+                alpha = if (supported) 1f else 0.45f
             }
             fun style() {
-                val active = isOn()
+                val active = supported && isOn()
                 tv.setTextColor(if (active) GlassTokens.OPTICAL_GOLD else GlassTokens.TEXT_PRIMARY)
                 tv.background = GradientDrawable().apply {
                     cornerRadius = dp(12).toFloat()
@@ -785,6 +810,10 @@ class LiquidBottomSheetController(
             }
             tv.setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                if (!supported) {
+                    Toast.makeText(context, unsupportedReason.ifEmpty { "$label no soportado por este sensor" }, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
                 onToggle()
                 style()
             }
@@ -793,19 +822,38 @@ class LiquidBottomSheetController(
                 rightMargin = dp(5)
             })
         }
-        addQuickToggle("RAW DNG", { cb.getManual().rawDngEnabled }) {
+        addQuickToggle(
+            label = "RAW DNG",
+            supported = caps.supportsRaw,
+            unsupportedReason = "Este sensor no expone captura RAW_SENSOR (.dng)",
+            isOn = { cb.getManual().rawDngEnabled }
+        ) {
             val m = cb.getManual()
             cb.updateManual(m.copy(rawDngEnabled = !m.rawDngEnabled), true)
         }
-        addQuickToggle("Flash LED", { cb.getManual().torchEnabled }) {
+        addQuickToggle(
+            label = "Flash LED",
+            supported = caps.supportsTorch,
+            unsupportedReason = "Flash LED disponible en cámara trasera",
+            isOn = { cb.getManual().torchEnabled }
+        ) {
             val m = cb.getManual()
             cb.updateManual(m.copy(torchEnabled = !m.torchEnabled), false)
         }
-        addQuickToggle("HLG 10-bit", { cb.getManual().hdrHlg10Enabled }) {
+        addQuickToggle(
+            label = "HLG 10-bit",
+            supported = caps.supportsHlg10,
+            unsupportedReason = "Este sensor no soporta perfil HDR HLG 10-bit",
+            isOn = { cb.getManual().hdrHlg10Enabled }
+        ) {
             val m = cb.getManual()
             cb.updateManual(m.copy(hdrHlg10Enabled = !m.hdrHlg10Enabled), true)
         }
-        addQuickToggle("Marco", { cb.getManual().leicaWatermarkEnabled }) {
+        addQuickToggle(
+            label = "Marco",
+            supported = true,
+            isOn = { cb.getManual().leicaWatermarkEnabled }
+        ) {
             val m = cb.getManual()
             cb.updateManual(m.copy(leicaWatermarkEnabled = !m.leicaWatermarkEnabled), false)
         }

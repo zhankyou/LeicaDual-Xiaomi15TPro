@@ -7,6 +7,7 @@ import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -62,6 +63,13 @@ class DualCamera2Controller(
     private var pendingRawResult: TotalCaptureResult? = null
     private var pendingRawCallback: ((CameraCharacteristics, TotalCaptureResult, Image) -> Unit)? = null
 
+    // Hardware native-resolution JPEG capture pipeline (for single-camera modes)
+    private var jpegImageReader: ImageReader? = null
+    private val jpegCaptureLock = Any()
+    private var pendingJpegCallback: ((ByteArray) -> Unit)? = null
+    private var pendingJpegFallback: (() -> Unit)? = null
+    private var jpegTimeoutRunnable: Runnable? = null
+
     var sessionMode: CameraSessionMode = CameraSessionMode.DUAL_BACK_FRONT
         private set
     var qualityPreset: VideoQualityPreset = VideoQualityPreset.FHD_1080P_30
@@ -80,9 +88,14 @@ class DualCamera2Controller(
         private set
     @Volatile var activeAchievedFps: Int = 30
         private set
+    @Volatile var activeIsHighSpeed: Boolean = false
+        private set
+    @Volatile var isDualHardwareSupported: Boolean = true
+        private set
 
     private var rearLensPairIndex: Int = 0
     private var fallbackTried720p: Boolean = false
+    private var openingSecondaryCamera: Boolean = false
 
     private val resumeContinuousAfRunnable = Runnable {
         if (!manualSettings.isManualFocus && !manualSettings.aeAfLocked && sessionMode != CameraSessionMode.SUPER_MOON) {
@@ -172,12 +185,16 @@ class DualCamera2Controller(
         configureSession(mode = CameraSessionMode.DUAL_REAR_LENSES, quality = qualityPreset)
     }
 
-    private var lastPhysicalZoomBandA: Int = 1 // 0 = Ultra-Wide (<0.95x), 1 = Main, 2 = Tele (>=4.6x)
+    private var lastPhysicalSubLensKeyA: String = "main"
 
-    private fun zoomBandOf(z: Float): Int = when {
-        z < 0.95f -> 0
-        z >= 4.6f -> 2
-        else -> 1
+    private fun computeSubLensKey(desc: CameraLensDescriptor?, zoomRatio: Float): String {
+        val activeSub = resolveActivePhysicalSubLens(desc, zoomRatio)
+        if (activeSub != null) return "phys_${activeSub.cameraId}"
+        return when {
+            zoomRatio < 0.95f -> "uw"
+            zoomRatio >= 4.6f -> "tele"
+            else -> "main"
+        }
     }
 
     fun setZoomA(ratio: Float) {
@@ -187,14 +204,14 @@ class DualCamera2Controller(
         } else {
             ratio.coerceIn(0.6f, 10f)
         }
-        val prevBand = lastPhysicalZoomBandA
-        val nextBand = zoomBandOf(clamped)
+        val prevKey = lastPhysicalSubLensKeyA
+        val nextKey = computeSubLensKey(desc, clamped)
         zoomRatioA = clamped
-        lastPhysicalZoomBandA = nextBand
+        lastPhysicalSubLensKeyA = nextKey
 
         camHandler?.post {
-            if (prevBand != nextBand && !manualSettings.isManualFocus) {
-                // Crossing physical sub-lens boundary (e.g., 1x ID 2 -> 0.6x Ultra-Wide ID 3 or 5x Tele ID 4):
+            if (prevKey != nextKey && !manualSettings.isManualFocus) {
+                // Crossing dynamic physical sub-lens boundary (0.5x/0.6x UW, 1x Main, 2x/3x/5x/10x Tele):
                 // Clear stale AF/AE metering regions from previous lens and re-converge cleanly on new sub-lens!
                 onPhysicalLensBoundaryCrossedInternal()
             } else {
@@ -212,27 +229,31 @@ class DualCamera2Controller(
             b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
             b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
             b.set(CaptureRequest.CONTROL_AE_LOCK, false)
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
             applyCommonParameters(b, desc, zoomRatioA, isPrimary = true)
-            s.capture(b.build(), captureCallbackA, camHandler)
+            if (s !is CameraConstrainedHighSpeedCaptureSession) {
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                s.capture(b.build(), captureCallbackA, camHandler)
+            }
 
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-            s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+            submitRepeatingA(s, b)
 
             // Schedule a clean focus verification check 240ms after physical sub-lens switch (fixes 0.6x UW blur!)
-            camHandler?.postDelayed({
-                if (!manualSettings.isManualFocus && !manualSettings.aeAfLocked && sessionMode != CameraSessionMode.SUPER_MOON) {
-                    val supportsAutoAf = desc.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
-                    if (supportsAutoAf && (
-                            lastAfStateA == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
-                                lastAfStateA == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
-                                lastAfStateA == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
-                            )
-                    ) {
-                        triggerTapToFocus(0.5f, 0.5f, lockAfterFocus = false)
+            if (s !is CameraConstrainedHighSpeedCaptureSession) {
+                camHandler?.postDelayed({
+                    if (!manualSettings.isManualFocus && !manualSettings.aeAfLocked && sessionMode != CameraSessionMode.SUPER_MOON) {
+                        val supportsAutoAf = desc.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
+                        if (supportsAutoAf && (
+                                lastAfStateA == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
+                                    lastAfStateA == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
+                                    lastAfStateA == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                                )
+                        ) {
+                            triggerTapToFocus(0.5f, 0.5f, lockAfterFocus = false)
+                        }
                     }
-                }
-            }, 240L)
+                }, 240L)
+            }
         } catch (_: Throwable) {
             applyRepeatingParametersA()
         }
@@ -246,11 +267,12 @@ class DualCamera2Controller(
         val lenses = hardwareProfile?.lenses ?: return null
         val subDescs = logicalDesc.physicalSubIds.mapNotNull { id -> lenses.find { it.cameraId == id } }
         if (subDescs.isEmpty()) return null
-        return when {
-            zoomRatio < 0.95f -> subDescs.minByOrNull { it.equivalent35mm } // Ultra-Wide (e.g., ID 3 ~15mm)
-            zoomRatio >= 4.6f -> subDescs.maxByOrNull { it.equivalent35mm } // Telephoto (e.g., ID 4 ~114mm)
-            else -> subDescs.firstOrNull { it.equivalent35mm in 20..28 } ?: subDescs.firstOrNull() // Main (e.g., ID 2 ~23mm)
-        }
+        val idx = Xiaomi15TProOptics.resolvePhysicalSubLensIndex(
+            zoomRatio = zoomRatio,
+            mainEq35mm = logicalDesc.equivalent35mm,
+            subLensEq35mmList = subDescs.map { it.equivalent35mm }
+        )
+        return subDescs.getOrNull(idx)
     }
 
     fun setZoomB(ratio: Float) {
@@ -349,6 +371,88 @@ class DualCamera2Controller(
         }
     }
 
+    /**
+     * Captures a genuine native-resolution hardware JPEG frame via Camera2 ImageReader (single-camera modes).
+     * Falls back cleanly via [onFallback] if the active session cannot capture hardware JPEG (e.g., Dual or High-Speed).
+     */
+    fun captureHighResJpeg(
+        deviceOrientationDegrees: Int,
+        onCaptured: (ByteArray) -> Unit,
+        onFallback: () -> Unit
+    ) {
+        camHandler?.post {
+            val reader = jpegImageReader
+            val session = sessionA
+            val device = cameraDeviceA
+            val desc = descriptorA
+
+            if (compositor.dualActive ||
+                activeIsHighSpeed ||
+                reader == null ||
+                session == null ||
+                session is CameraConstrainedHighSpeedCaptureSession ||
+                device == null ||
+                desc == null
+            ) {
+                onFallback()
+                return@post
+            }
+
+            synchronized(jpegCaptureLock) {
+                jpegTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
+                pendingJpegCallback = onCaptured
+                pendingJpegFallback = onFallback
+                val timeout = Runnable {
+                    val fb = synchronized(jpegCaptureLock) {
+                        val f = pendingJpegFallback
+                        pendingJpegCallback = null
+                        pendingJpegFallback = null
+                        jpegTimeoutRunnable = null
+                        f
+                    }
+                    fb?.invoke()
+                }
+                jpegTimeoutRunnable = timeout
+                camHandler?.postDelayed(timeout, 2500L)
+            }
+
+            try {
+                val still = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                still.addTarget(reader.surface)
+                applyCommonParameters(still, desc, zoomRatioA, isPrimary = true)
+                still.set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                still.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(desc, deviceOrientationDegrees))
+                session.capture(still.build(), null, camHandler)
+            } catch (_: Throwable) {
+                val fb = synchronized(jpegCaptureLock) {
+                    jpegTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
+                    val f = pendingJpegFallback
+                    pendingJpegCallback = null
+                    pendingJpegFallback = null
+                    jpegTimeoutRunnable = null
+                    f
+                }
+                fb?.invoke()
+            }
+        }
+    }
+
+    private fun computeJpegOrientation(desc: CameraLensDescriptor, deviceOrientationDegrees: Int): Int {
+        // Convert our sensor convention (90=portrait, 0=land-left, 180=land-right, 270=upside-down)
+        // to AOSP clockwise device rotation (0=portrait, 270=land-left, 90=land-right, 180=upside-down)
+        val cwDeviceRot = when (deviceOrientationDegrees) {
+            0 -> 270
+            180 -> 90
+            270 -> 180
+            else -> 0
+        }
+        return if (desc.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (desc.sensorOrientation - cwDeviceRot + 360) % 360
+        } else {
+            (desc.sensorOrientation + cwDeviceRot + 360) % 360
+        }
+    }
+
     private fun tryDispatchRawPairLocked() {
         val img = pendingRawImage ?: return
         val res = pendingRawResult ?: return
@@ -406,22 +510,33 @@ class DualCamera2Controller(
                 val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
 
                 b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-                s.capture(b.build(), captureCallbackA, camHandler)
-
-                if (maxAf > 0 && !manualSettings.isManualFocus && desc.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)) {
-                    b.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                if (s is CameraConstrainedHighSpeedCaptureSession) {
+                    if (maxAf > 0 && !manualSettings.isManualFocus) {
+                        b.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                    }
+                    if (maxAe > 0 && !manualSettings.isManualExposure) {
+                        b.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                        b.set(CaptureRequest.CONTROL_AE_LOCK, lockAfterFocus)
+                    }
+                    submitRepeatingA(s, b)
+                } else {
+                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
                     s.capture(b.build(), captureCallbackA, camHandler)
-                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                }
-                if (maxAe > 0 && !manualSettings.isManualExposure) {
-                    b.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-                    b.set(CaptureRequest.CONTROL_AE_LOCK, lockAfterFocus)
-                }
 
-                s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+                    if (maxAf > 0 && !manualSettings.isManualFocus && desc.afAvailableModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)) {
+                        b.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                        s.capture(b.build(), captureCallbackA, camHandler)
+                        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    }
+                    if (maxAe > 0 && !manualSettings.isManualExposure) {
+                        b.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                        b.set(CaptureRequest.CONTROL_AE_LOCK, lockAfterFocus)
+                    }
+
+                    s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+                }
 
                 if (lockAfterFocus) {
                     manualSettings = manualSettings.copy(aeAfLocked = true)
@@ -446,11 +561,13 @@ class DualCamera2Controller(
             b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
             b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
             b.set(CaptureRequest.CONTROL_AE_LOCK, false)
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-            s.capture(b.build(), captureCallbackA, camHandler)
+            if (s !is CameraConstrainedHighSpeedCaptureSession) {
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                s.capture(b.build(), captureCallbackA, camHandler)
+            }
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             applyCommonParameters(b, desc, zoomRatioA, isPrimary = true)
-            s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+            submitRepeatingA(s, b)
         } catch (_: Throwable) {
         }
     }
@@ -459,20 +576,31 @@ class DualCamera2Controller(
     fun getSecondaryLensDescriptor(): CameraLensDescriptor? = descriptorB
     fun getMaxZoomA(): Float = descriptorA?.maxZoom ?: 10f
     fun getMinZoomA(): Float = descriptorA?.minZoom ?: 0.6f
+    fun getMaxZoomB(): Float = descriptorB?.maxZoom ?: 10f
+    fun getMinZoomB(): Float = descriptorB?.minZoom ?: 1.0f
 
     private fun closeAllCamerasInternal() {
         camHandler?.removeCallbacks(resumeContinuousAfRunnable)
+        openingSecondaryCamera = false
+        activeIsHighSpeed = false
         synchronized(rawCaptureLock) {
             try { pendingRawImage?.close() } catch (_: Throwable) {}
             pendingRawImage = null
             pendingRawResult = null
             pendingRawCallback = null
         }
+        synchronized(jpegCaptureLock) {
+            jpegTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
+            jpegTimeoutRunnable = null
+            pendingJpegCallback = null
+            pendingJpegFallback = null
+        }
         try { sessionA?.close() } catch (_: Throwable) {}
         try { sessionB?.close() } catch (_: Throwable) {}
         try { cameraDeviceA?.close() } catch (_: Throwable) {}
         try { cameraDeviceB?.close() } catch (_: Throwable) {}
         try { rawImageReader?.close() } catch (_: Throwable) {}
+        try { jpegImageReader?.close() } catch (_: Throwable) {}
         sessionA = null
         sessionB = null
         cameraDeviceA = null
@@ -480,6 +608,7 @@ class DualCamera2Controller(
         builderA = null
         builderB = null
         rawImageReader = null
+        jpegImageReader = null
         rawCharsA = null
     }
 
@@ -512,21 +641,27 @@ class DualCamera2Controller(
                 compositor.superMoonMode = isMoon
                 compositor.resetFrameFlags(resetA = true, resetB = true)
 
-                val sizeA = chooseOptimalStreamSize(ultraBack.cameraId, qualityPreset, isConcurrent = false)
+                val wantsHighSpeed = !isMoon && qualityPreset.fps >= 120 && !hasRegularFpsRange(ultraBack.cameraId, qualityPreset.fps)
+                val hsConfig = if (wantsHighSpeed) chooseHighSpeedConfig(ultraBack.cameraId, qualityPreset) else null
+                val sizeA = hsConfig?.first ?: chooseOptimalStreamSize(ultraBack.cameraId, qualityPreset, isConcurrent = false)
                 compositor.updateStreamBufferSizes(sizeA.width, sizeA.height, sizeA.width, sizeA.height)
-                val attachRaw = manualSettings.rawDngEnabled && ultraBack.supportsRaw
+                val attachRaw = hsConfig == null && manualSettings.rawDngEnabled && ultraBack.supportsRaw
+                val attachJpeg = hsConfig == null && ultraBack.maxJpegWidth > 0 && ultraBack.maxJpegHeight > 0
                 openSingleCamera(
                     cameraId = ultraBack.cameraId,
                     targetSurface = compositor.camASurface ?: return,
                     fps = qualityPreset.fps,
                     isPrimary = true,
                     attachRawReader = attachRaw,
+                    attachJpegReader = attachJpeg,
                     rawDesc = ultraBack,
+                    highSpeedRange = hsConfig?.second,
                     onReady = {
                         val tag = if (isMoon) "SÚPER LUNA ${"%.0f".format(zoomRatioA)}x" else "PRO ID ${ultraBack.cameraId}"
+                        val hsTag = if (activeIsHighSpeed) " · HS" else ""
                         val rawTag = if (rawImageReader != null) " · RAW" else ""
-                        onActiveStateChanged(false, "$tag · ${sizeA.height}p@${activeAchievedFps}$rawTag")
-                        if (!isMoon) scheduleInitialAfKick()
+                        onActiveStateChanged(false, "$tag · ${sizeA.height}p@${activeAchievedFps}$hsTag$rawTag")
+                        if (!isMoon && !activeIsHighSpeed) scheduleInitialAfKick()
                     }
                 )
             }
@@ -550,13 +685,16 @@ class DualCamera2Controller(
                 val sizeA = chooseOptimalStreamSize(target.cameraId, frontSafePreset, isConcurrent = false)
                 compositor.updateStreamBufferSizes(sizeA.width, sizeA.height, sizeA.width, sizeA.height)
                 val attachRaw = manualSettings.rawDngEnabled && target.supportsRaw
+                val attachJpeg = target.maxJpegWidth > 0 && target.maxJpegHeight > 0
                 openSingleCamera(
                     cameraId = target.cameraId,
                     targetSurface = compositor.camASurface ?: return,
                     fps = frontSafePreset.fps.coerceAtMost(60),
                     isPrimary = true,
                     attachRawReader = attachRaw,
+                    attachJpegReader = attachJpeg,
                     rawDesc = target,
+                    highSpeedRange = null,
                     onReady = {
                         val rawTag = if (rawImageReader != null) " · RAW" else ""
                         onActiveStateChanged(false, "FRONTAL PRO · ${sizeA.height}p@${activeAchievedFps}$rawTag")
@@ -566,11 +704,15 @@ class DualCamera2Controller(
 
             CameraSessionMode.DUAL_BACK_FRONT -> {
                 if (concBack == null) return
+                if (frontCam == null) {
+                    fallbackToSingleRearBecauseUnsupported("No se encontró cámara frontal — modo Pro Única activo")
+                    return
+                }
                 descriptorA = concBack
                 descriptorB = frontCam
                 zoomRatioA = zoomRatioA.coerceIn(concBack.minZoom, concBack.maxZoom)
-                zoomRatioB = if (frontCam != null) zoomRatioB.coerceIn(frontCam.minZoom, frontCam.maxZoom) else 1.0f
-                compositor.dualActive = frontCam != null
+                zoomRatioB = zoomRatioB.coerceIn(frontCam.minZoom, frontCam.maxZoom)
+                compositor.dualActive = true
                 compositor.camAIsFront = false
                 compositor.camBIsFront = true
                 compositor.superMoonMode = false
@@ -583,12 +725,7 @@ class DualCamera2Controller(
                 }
                 val dualFps = if (effectivePreset == VideoQualityPreset.FHD_1080P_60 && !use720pSafeStream) 60 else 30
 
-                val (sizeA, sizeB) = if (frontCam != null) {
-                    negotiateConcurrentSizes(concBack.cameraId, frontCam.cameraId, effectivePreset)
-                } else {
-                    val s = chooseOptimalStreamSize(concBack.cameraId, effectivePreset, isConcurrent = true)
-                    s to s
-                }
+                val (sizeA, sizeB) = negotiateConcurrentSizes(concBack.cameraId, frontCam.cameraId, effectivePreset)
                 compositor.updateStreamBufferSizes(sizeA.width, sizeA.height, sizeB.width, sizeB.height)
 
                 openSingleCamera(
@@ -597,14 +734,12 @@ class DualCamera2Controller(
                     fps = dualFps,
                     isPrimary = true,
                     attachRawReader = false,
+                    attachJpegReader = false,
                     rawDesc = null,
+                    highSpeedRange = null,
                     onReady = {
                         scheduleInitialAfKick()
-                        if (frontCam != null) {
-                            openSecondaryFrontOrAuxCamera(frontCam.cameraId, sizeA, sizeB, dualFps, use720pSafeStream)
-                        } else {
-                            onActiveStateChanged(false, "Cámara trasera activa")
-                        }
+                        openSecondaryFrontOrAuxCamera(frontCam.cameraId, sizeA, sizeB, dualFps, use720pSafeStream)
                     }
                 )
             }
@@ -682,9 +817,15 @@ class DualCamera2Controller(
         already720p: Boolean
     ) {
         val surfaceB = compositor.camBSurface ?: return
+        openingSecondaryCamera = true
         try {
             cameraManager.openCamera(secondId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    openingSecondaryCamera = false
+                    if (sessionMode != CameraSessionMode.DUAL_BACK_FRONT || cameraDeviceA == null) {
+                        camera.close()
+                        return
+                    }
                     cameraDeviceB = camera
                     createStandardSession(
                         camera = camera,
@@ -692,8 +833,11 @@ class DualCamera2Controller(
                         fps = fps.coerceAtMost(60),
                         isPrimary = false,
                         attachRawReader = false,
+                        attachJpegReader = false,
                         rawDesc = null,
+                        highSpeedRange = null,
                         onConfigured = {
+                            isDualHardwareSupported = true
                             compositor.dualActive = true
                             onActiveStateChanged(
                                 true,
@@ -705,36 +849,51 @@ class DualCamera2Controller(
                                 fallbackTried720p = true
                                 configureSession(sessionMode, VideoQualityPreset.HD_720P_30, force720pFallback = true)
                             } else {
-                                compositor.dualActive = false
-                                onActiveStateChanged(false, "ISP Único · Swap en vivo")
-                                onStatusMessage("El ISP limitó el segundo flujo a esta calidad")
+                                fallbackToSingleRearBecauseUnsupported("Este dispositivo no soporta 2 cámaras simultáneas — modo Pro Única activo")
                             }
                         }
                     )
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    openingSecondaryCamera = false
                     camera.close()
                     if (cameraDeviceB === camera) cameraDeviceB = null
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
+                    openingSecondaryCamera = false
                     camera.close()
                     if (cameraDeviceB === camera) cameraDeviceB = null
-                    if (!already720p && !fallbackTried720p) {
+                    val skip720Retry = (error == ERROR_MAX_CAMERAS_IN_USE) &&
+                        (hardwareProfile?.hasCertifiedBackFrontConcurrent == false)
+                    if (!skip720Retry && !already720p && !fallbackTried720p) {
                         fallbackTried720p = true
                         configureSession(sessionMode, VideoQualityPreset.HD_720P_30, force720pFallback = true)
                     } else {
-                        compositor.dualActive = false
-                        onActiveStateChanged(false, "ISP Único")
-                        onStatusMessage("Error abriendo 2ª cámara ($error)")
+                        fallbackToSingleRearBecauseUnsupported("Hardware sin cámaras concurrentes (cód. $error) — modo Pro Única activo")
                     }
                 }
             }, camHandler)
         } catch (t: Throwable) {
-            compositor.dualActive = false
-            onActiveStateChanged(false, "ISP Único")
-            onStatusMessage("Aviso Camera2: ${t.localizedMessage ?: "2º sensor ocupado"}")
+            openingSecondaryCamera = false
+            fallbackToSingleRearBecauseUnsupported("2ª cámara no disponible simultáneamente — modo Pro Única activo")
+        }
+    }
+
+    private fun fallbackToSingleRearBecauseUnsupported(reason: String) {
+        isDualHardwareSupported = false
+        openingSecondaryCamera = false
+        sessionMode = CameraSessionMode.SINGLE_PRO_BACK
+        descriptorB = null
+        compositor.dualActive = false
+        compositor.camBIsFront = false
+        onStatusMessage(reason)
+        if (cameraDeviceA == null || sessionA == null) {
+            // Camera A was evicted by non-concurrent HAL — cleanly reopen rear Pro camera!
+            openRequestedModeInternal(false)
+        } else {
+            onActiveStateChanged(false, "Pro Única · Dispositivo sin modo dual")
         }
     }
 
@@ -853,7 +1012,9 @@ class DualCamera2Controller(
         fps: Int,
         isPrimary: Boolean,
         attachRawReader: Boolean,
+        attachJpegReader: Boolean,
         rawDesc: CameraLensDescriptor?,
+        highSpeedRange: Range<Int>?,
         onReady: () -> Unit
     ) {
         try {
@@ -865,51 +1026,71 @@ class DualCamera2Controller(
                     } else {
                         cameraDeviceB = camera
                     }
-                    createStandardSession(
-                        camera = camera,
-                        surface = targetSurface,
-                        fps = fps,
-                        isPrimary = isPrimary,
-                        attachRawReader = attachRawReader,
-                        rawDesc = rawDesc,
-                        onConfigured = onReady,
-                        onFailed = {
-                            if (attachRawReader) {
-                                // Retry cleanly without RAW_SENSOR output if HAL rejected RAW+Preview at this resolution
-                                try { rawImageReader?.close() } catch (_: Throwable) {}
-                                rawImageReader = null
-                                createStandardSession(
-                                    camera = camera,
-                                    surface = targetSurface,
-                                    fps = fps,
-                                    isPrimary = isPrimary,
-                                    attachRawReader = false,
-                                    rawDesc = null,
-                                    onConfigured = onReady,
-                                    onFailed = {
+                    fun attemptSession(useRaw: Boolean, useJpeg: Boolean, useHsRange: Range<Int>?) {
+                        createStandardSession(
+                            camera = camera,
+                            surface = targetSurface,
+                            fps = fps,
+                            isPrimary = isPrimary,
+                            attachRawReader = useRaw,
+                            attachJpegReader = useJpeg,
+                            rawDesc = rawDesc,
+                            highSpeedRange = useHsRange,
+                            onConfigured = onReady,
+                            onFailed = {
+                                when {
+                                    useHsRange != null -> {
+                                        // High-Speed session rejected by HAL -> fall back to regular session with native JPEG/RAW if enabled
+                                        val regSize = chooseOptimalStreamSize(cameraId, qualityPreset, isConcurrent = false)
+                                        compositor.updateStreamBufferSizes(regSize.width, regSize.height, regSize.width, regSize.height)
+                                        val fallbackRaw = manualSettings.rawDngEnabled && rawDesc?.supportsRaw == true
+                                        val fallbackJpeg = rawDesc != null && rawDesc.maxJpegWidth > 0 && rawDesc.maxJpegHeight > 0
+                                        attemptSession(useRaw = fallbackRaw, useJpeg = fallbackJpeg, useHsRange = null)
+                                    }
+                                    useRaw -> {
+                                        // Retry cleanly without RAW_SENSOR output if HAL rejected RAW+Preview
+                                        try { rawImageReader?.close() } catch (_: Throwable) {}
+                                        rawImageReader = null
+                                        attemptSession(useRaw = false, useJpeg = useJpeg, useHsRange = null)
+                                    }
+                                    useJpeg -> {
+                                        // Retry cleanly without native JPEG output on LIMITED/LEGACY HALs
+                                        try { jpegImageReader?.close() } catch (_: Throwable) {}
+                                        jpegImageReader = null
+                                        attemptSession(useRaw = false, useJpeg = false, useHsRange = null)
+                                    }
+                                    else -> {
                                         onStatusMessage("Error al configurar sesión de cámara $cameraId")
                                     }
-                                )
-                            } else {
-                                onStatusMessage("Error al configurar sesión de cámara $cameraId")
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
+                    attemptSession(attachRawReader, attachJpegReader, highSpeedRange)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
                     if (isPrimary && cameraDeviceA === camera) {
                         cameraDeviceA = null
-                        if (sessionMode == CameraSessionMode.DUAL_BACK_FRONT && !fallbackTried720p) {
-                            fallbackTried720p = true
-                            configureSession(sessionMode, VideoQualityPreset.HD_720P_30, force720pFallback = true)
+                        sessionA = null
+                        if (sessionMode == CameraSessionMode.DUAL_BACK_FRONT) {
+                            if (!fallbackTried720p && (hardwareProfile?.hasCertifiedBackFrontConcurrent != false)) {
+                                fallbackTried720p = true
+                                configureSession(sessionMode, VideoQualityPreset.HD_720P_30, force720pFallback = true)
+                            } else {
+                                fallbackToSingleRearBecauseUnsupported("El HAL cerró la cámara trasera al abrir la frontal — modo Pro Única activo")
+                            }
                         }
                     }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
+                    if (isPrimary && cameraDeviceA === camera) {
+                        cameraDeviceA = null
+                        sessionA = null
+                    }
                     onStatusMessage("Error cámara $cameraId (código $error)")
                 }
             }, camHandler)
@@ -924,16 +1105,20 @@ class DualCamera2Controller(
         fps: Int,
         isPrimary: Boolean,
         attachRawReader: Boolean,
+        attachJpegReader: Boolean,
         rawDesc: CameraLensDescriptor?,
+        highSpeedRange: Range<Int>?,
         onConfigured: () -> Unit,
         onFailed: () -> Unit
     ) {
         try {
             val desc = if (isPrimary) descriptorA else descriptorB
+            val isHs = isPrimary && highSpeedRange != null && !compositor.dualActive
             val outputs = mutableListOf<OutputConfiguration>()
             val previewOut = OutputConfiguration(surface)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 isPrimary &&
+                !isHs &&
                 !compositor.dualActive &&
                 manualSettings.hdrHlg10Enabled &&
                 desc?.supportsHlg10 == true
@@ -945,7 +1130,48 @@ class DualCamera2Controller(
             }
             outputs.add(previewOut)
 
-            if (isPrimary && attachRawReader && rawDesc != null && rawDesc.supportsRaw && rawDesc.maxRawWidth > 0 && rawDesc.maxRawHeight > 0) {
+            if (isPrimary && !isHs && attachJpegReader && desc != null && desc.maxJpegWidth > 0 && desc.maxJpegHeight > 0) {
+                try {
+                    jpegImageReader?.close()
+                    val jReader = ImageReader.newInstance(
+                        desc.maxJpegWidth,
+                        desc.maxJpegHeight,
+                        ImageFormat.JPEG,
+                        2
+                    )
+                    jReader.setOnImageAvailableListener({ r ->
+                        val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                        val bytes = try {
+                            val buf = img.planes[0].buffer
+                            ByteArray(buf.remaining()).also { buf.get(it) }
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            try { img.close() } catch (_: Throwable) {}
+                        }
+                        val cbPair = synchronized(jpegCaptureLock) {
+                            jpegTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
+                            jpegTimeoutRunnable = null
+                            val c = pendingJpegCallback
+                            val f = pendingJpegFallback
+                            pendingJpegCallback = null
+                            pendingJpegFallback = null
+                            c to f
+                        }
+                        if (bytes != null && bytes.isNotEmpty() && cbPair.first != null) {
+                            cbPair.first?.invoke(bytes)
+                        } else {
+                            cbPair.second?.invoke()
+                        }
+                    }, camHandler)
+                    jpegImageReader = jReader
+                    outputs.add(OutputConfiguration(jReader.surface))
+                } catch (_: Throwable) {
+                    jpegImageReader = null
+                }
+            }
+
+            if (isPrimary && !isHs && attachRawReader && rawDesc != null && rawDesc.supportsRaw && rawDesc.maxRawWidth > 0 && rawDesc.maxRawHeight > 0) {
                 try {
                     rawImageReader?.close()
                     val reader = ImageReader.newInstance(
@@ -974,13 +1200,18 @@ class DualCamera2Controller(
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && camExecutor != null) {
+                val sessionType = if (isHs) {
+                    SessionConfiguration.SESSION_HIGH_SPEED
+                } else {
+                    SessionConfiguration.SESSION_REGULAR
+                }
                 val sessionCfg = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
+                    sessionType,
                     outputs,
                     camExecutor!!,
                     object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(session: CameraCaptureSession) {
-                            onSessionReady(camera, session, surface, fps, isPrimary)
+                            onSessionReady(camera, session, surface, fps, isPrimary, highSpeedRange)
                             onConfigured()
                         }
 
@@ -992,13 +1223,14 @@ class DualCamera2Controller(
                 camera.createCaptureSession(sessionCfg)
             } else {
                 val surfaces = mutableListOf(surface)
+                jpegImageReader?.surface?.let { surfaces.add(it) }
                 rawImageReader?.surface?.let { surfaces.add(it) }
                 @Suppress("DEPRECATION")
                 camera.createCaptureSession(
                     surfaces,
                     object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(session: CameraCaptureSession) {
-                            onSessionReady(camera, session, surface, fps, isPrimary)
+                            onSessionReady(camera, session, surface, fps, isPrimary, null)
                             onConfigured()
                         }
 
@@ -1019,13 +1251,18 @@ class DualCamera2Controller(
         session: CameraCaptureSession,
         surface: Surface,
         fps: Int,
-        isPrimary: Boolean
+        isPrimary: Boolean,
+        highSpeedRange: Range<Int>?
     ) {
-        val template = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+        val isHs = session is CameraConstrainedHighSpeedCaptureSession && highSpeedRange != null
+        val template = camera.createCaptureRequest(
+            if (isHs) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+        )
         template.addTarget(surface)
-        val bestRange = chooseBestFpsRange(camera.id, fps)
+        val bestRange = if (isHs && highSpeedRange != null) highSpeedRange else chooseBestFpsRange(camera.id, fps)
         template.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestRange)
         if (isPrimary) {
+            activeIsHighSpeed = isHs
             activeAchievedFps = bestRange.upper
             sessionA = session
             builderA = template
@@ -1037,13 +1274,22 @@ class DualCamera2Controller(
         }
     }
 
+    private fun submitRepeatingA(session: CameraCaptureSession, builder: CaptureRequest.Builder) {
+        if (session is CameraConstrainedHighSpeedCaptureSession) {
+            val burst = session.createHighSpeedRequestList(builder.build())
+            session.setRepeatingBurst(burst, captureCallbackA, camHandler)
+        } else {
+            session.setRepeatingRequest(builder.build(), captureCallbackA, camHandler)
+        }
+    }
+
     private fun applyRepeatingParametersA() {
         val b = builderA ?: return
         val s = sessionA ?: return
         val desc = descriptorA
         try {
             applyCommonParameters(b, desc, zoomRatioA, isPrimary = true)
-            s.setRepeatingRequest(b.build(), captureCallbackA, camHandler)
+            submitRepeatingA(s, b)
         } catch (_: Throwable) {
         }
     }
@@ -1068,9 +1314,19 @@ class DualCamera2Controller(
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && desc != null) {
+        if (desc != null) {
             val z = zoomRatio.coerceIn(desc.minZoom, desc.maxZoom)
-            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+            } else if (desc.activeArrayWidth > 0 && desc.activeArrayHeight > 0) {
+                // Android 10 (API 29) universal zoom fallback via SCALER_CROP_REGION
+                val crop = Xiaomi15TProOptics.computeScalerCropRegion(
+                    desc.activeArrayWidth,
+                    desc.activeArrayHeight,
+                    z.coerceAtLeast(1.0f)
+                )
+                builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(crop[0], crop[1], crop[2], crop[3]))
+            }
         }
 
         // Resolve the real active physical sub-lens (e.g. ID 3 15mm UW at 0.6x has OIS=No!)
@@ -1259,6 +1515,45 @@ class DualCamera2Controller(
                 ?: Size(1920, 1080)
         } catch (_: Throwable) {
             Size(1920, 1080)
+        }
+    }
+
+    private fun hasRegularFpsRange(cameraId: String, targetFps: Int): Boolean {
+        return try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+            ranges.any { it.upper >= targetFps }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Negotiates a CameraConstrainedHighSpeedCaptureSession (Size, Range<Int>) pair for >=120fps
+     * on Snapdragon / Exynos / Tensor / non-Xiaomi HALs that forbid >=120fps in SESSION_REGULAR.
+     */
+    private fun chooseHighSpeedConfig(cameraId: String, preset: VideoQualityPreset): Pair<Size, Range<Int>>? {
+        return try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+            val hsSizes = map.highSpeedVideoSizes.orEmpty()
+            if (hsSizes.isEmpty()) return null
+
+            val desiredW = maxOf(preset.width, preset.height)
+            val candidates = mutableListOf<Pair<Size, Range<Int>>>()
+            for (sz in hsSizes) {
+                val ranges = try { map.getHighSpeedVideoFpsRangesFor(sz).orEmpty() } catch (_: Throwable) { emptyArray() }
+                val matchingRange = ranges
+                    .filter { it.upper >= preset.fps }
+                    .sortedWith(compareByDescending<Range<Int>> { it.lower }.thenBy { it.upper })
+                    .firstOrNull()
+                if (matchingRange != null && sz.width <= desiredW + 64) {
+                    candidates.add(sz to matchingRange)
+                }
+            }
+            candidates.maxByOrNull { it.first.width.toLong() * it.first.height.toLong() }
+        } catch (_: Throwable) {
+            null
         }
     }
 

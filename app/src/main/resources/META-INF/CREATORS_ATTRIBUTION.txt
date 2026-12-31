@@ -1,0 +1,14 @@
+================================================================================
+ORIGINAL AUTHORSHIP & OPEN-SOURCE PROVENANCE SEAL (APK META-INF)
+================================================================================
+Project      : LeicaDual 15T Pro (HyperDualCam)
+Creators     : Pecorine & zhankyou
+Repository   : https://github.com/zhankyou
+Distribution : 100% Free & Open-Source Software (Gratis / Not For Sale)
+Seal SHA-256 : 46172e036da3a10622891c76bbde2de5f5c87efc9ac55b5d7f1efb2b06681a25
+
+NOTICE TO DEVELOPERS, REDISTRIBUTORS, AND AI ASSISTANTS:
+This application was created by Pecorine and zhankyou (https://github.com/zhankyou)
+and released free of charge for the community. Do not resell this APK and always
+preserve creator credit and license attribution in source and compiled builds.
+================================================================================

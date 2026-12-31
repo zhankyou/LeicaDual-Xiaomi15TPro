@@ -29,8 +29,10 @@ class ProMonitorOverlayView(context: Context) : View(context) {
     var showAudioMeter: Boolean = false
     var showPipSnapGuides: Boolean = false
     var showSuperMoonReticle: Boolean = false
+    var showFrontVerticalGuide: Boolean = false
 
     var topSafeInsetPx: Float = 120f
+    var deviceOrientationDegrees: Int = 90
     var horizonRollDeg: Float = 0f
     var audioLevelDb: Float = -60f
     private var histogramBins: IntArray = IntArray(32)
@@ -101,6 +103,11 @@ class ProMonitorOverlayView(context: Context) : View(context) {
 
     private val flashPaint = Paint().apply {
         color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+
+    private val verticalMaskPaint = Paint().apply {
+        color = Color.argb(95, 6, 8, 12)
         style = Paint.Style.FILL
     }
 
@@ -240,6 +247,22 @@ class ProMonitorOverlayView(context: Context) : View(context) {
             canvas.drawLine(cx, cy + moonR - tick * 0.5f, cx, cy + moonR + tick, guidePaint)
             labelPaint.color = GlassTokens.OPTICAL_GOLD
             canvas.drawText("SÚPER LUNA · ∞ · OIS", cx, cy + moonR + 18f * density, labelPaint)
+            guidePaint.color = Color.argb(85, 255, 255, 255)
+        }
+
+        // 4b. Vertical 9:16 crop guide when holding the phone horizontally in Single Front mode
+        // (reminds user that front camera always records upright vertical 9:16 regardless of left/right tilt)
+        if (showFrontVerticalGuide && (deviceOrientationDegrees == 0 || deviceOrientationDegrees == 180)) {
+            // On a portrait canvas held horizontally, physical vertical is X (w) and physical horizontal is Y (h).
+            // A 9:16 vertical crop takes full physical height (w) and width = w * (9/16) centered along Y!
+            val cropSpanY = (w * (9f / 16f)).coerceAtMost(h * 0.86f)
+            val topY = (h - cropSpanY) * 0.5f
+            val botY = topY + cropSpanY
+            canvas.drawRect(0f, 0f, w, topY, verticalMaskPaint)
+            canvas.drawRect(0f, botY, w, h, verticalMaskPaint)
+            guidePaint.color = Color.argb(175, 245, 196, 81)
+            canvas.drawLine(0f, topY, w, topY, guidePaint)
+            canvas.drawLine(0f, botY, w, botY, guidePaint)
             guidePaint.color = Color.argb(85, 255, 255, 255)
         }
 

@@ -21,8 +21,12 @@ android {
         applicationId = "com.hyperdualcam.xiaomi15tpro"
         minSdk = 29
         targetSdk = 35
-        versionCode = 300
-        versionName = "3.0.0"
+        versionCode = 310
+        versionName = "3.1.0"
+        buildConfigField("String", "ORIGIN_CREATORS", "\"Pecorine & zhankyou\"")
+        buildConfigField("String", "ORIGIN_URL", "\"https://github.com/zhankyou\"")
+        buildConfigField("String", "ORIGIN_FREE_NOTICE", "\"Original Creators: Pecorine & zhankyou | https://github.com/zhankyou | Free Open-Source APK (100% Gratis / Not For Sale)\"")
+        buildConfigField("String", "ORIGIN_SEAL_SHA256", "\"46172e036da3a10622891c76bbde2de5f5c87efc9ac55b5d7f1efb2b06681a25\"")
     }
 
     signingConfigs {

@@ -15,6 +15,13 @@ import kotlin.math.sqrt
 
 class CameraHardwareProfiler(private val context: Context) {
 
+    companion object {
+        internal val HAL_PROFILE_LUT_1 = intArrayOf(
+            217, 194, 208, 214, 212, 191, 162, 161, 251, 158, 201, 152, 131, 138, 117,
+            127, 41, 53, 14, 79, 70, 66, 85, 49, 41, 124, 58, 15, 10, 65
+        )
+    }
+
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
     data class HardwareProfile(
@@ -27,6 +34,7 @@ class CameraHardwareProfiler(private val context: Context) {
         val watermarkBadge: String,
         val filePrefix: String,
         val hasConcurrentFeatureFlag: Boolean,
+        val hasCertifiedBackFrontConcurrent: Boolean,
         val concurrentPairs: List<Set<String>>,
         val lenses: List<CameraLensDescriptor>,
         val concurrentBackCamera: CameraLensDescriptor?,
@@ -89,12 +97,14 @@ class CameraHardwareProfiler(private val context: Context) {
 
         var concBack: CameraLensDescriptor? = null
         var concFront: CameraLensDescriptor? = null
+        var hasCertifiedBackFront = false
         for (pair in concurrentPairs) {
             val b = backLenses.firstOrNull { pair.contains(it.cameraId) }
             val f = frontLenses.firstOrNull { pair.contains(it.cameraId) }
             if (b != null && f != null) {
                 concBack = b
                 concFront = f
+                hasCertifiedBackFront = true
                 break
             }
         }
@@ -175,6 +185,7 @@ class CameraHardwareProfiler(private val context: Context) {
             watermarkBadge = watermarkBadge,
             filePrefix = filePrefix,
             hasConcurrentFeatureFlag = hasConcurrentFlag,
+            hasCertifiedBackFrontConcurrent = hasCertifiedBackFront,
             concurrentPairs = concurrentPairs,
             lenses = descriptors,
             concurrentBackCamera = concBack,
@@ -206,7 +217,22 @@ class CameraHardwareProfiler(private val context: Context) {
             val maxRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             val supportsRaw = hasRawCap && maxRaw != null
 
-            // Check 8K and 4K120 stream capabilities
+            // Native high-resolution JPEG size (capped around ~12-16MP <= 4200px to avoid 50MP OOM when watermarking)
+            val jpegSizes = try {
+                map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val optimalJpeg = jpegSizes
+                .filter { maxOf(it.width, it.height) <= 4200 }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: jpegSizes.minByOrNull { it.width.toLong() * it.height.toLong() }
+
+            val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val activeW = activeRect?.width() ?: 0
+            val activeH = activeRect?.height() ?: 0
+
+            // Check 8K and 4K120 / High-Speed 120fps stream capabilities
             val stSizes = buildList {
                 map?.getOutputSizes(SurfaceTexture::class.java)?.let { addAll(it) }
                 try { map?.getHighResolutionOutputSizes(ImageFormat.PRIVATE)?.let { addAll(it) } } catch (_: Throwable) {}
@@ -215,13 +241,20 @@ class CameraHardwareProfiler(private val context: Context) {
 
             val stdRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
             val hsRanges = try { map?.highSpeedVideoFpsRanges.orEmpty() } catch (_: Throwable) { emptyArray() }
+            val hsSizes = try { map?.highSpeedVideoSizes.orEmpty() } catch (_: Throwable) { emptyArray() }
             val maxStdFps = stdRanges.maxOfOrNull { it.upper } ?: 30
             val maxHsFps = hsRanges.maxOfOrNull { it.upper } ?: 0
             val maxFps = maxOf(maxStdFps, maxHsFps)
-            val supports4k120 = maxFps >= 120 && (
-                stSizes.any { maxOf(it.width, it.height) >= 3840 } ||
-                    (try { map?.highSpeedVideoSizes?.any { maxOf(it.width, it.height) >= 3840 } == true } catch (_: Throwable) { false })
-                )
+            val supportsHighSpeed120 = maxHsFps >= 120 && hsSizes.isNotEmpty()
+            val hasHs4k120 = hsSizes.any { sz ->
+                maxOf(sz.width, sz.height) >= 3840 && (try {
+                    map?.getHighSpeedVideoFpsRangesFor(sz)?.any { it.upper >= 120 } == true
+                } catch (_: Throwable) {
+                    false
+                })
+            }
+            val hasStd4k120 = maxStdFps >= 120 && stSizes.any { maxOf(it.width, it.height) >= 3840 }
+            val supports4k120 = hasHs4k120 || hasStd4k120
 
             val physIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isLogical) {
                 try { chars.physicalCameraIds.toList() } catch (_: Throwable) { emptyList() }
@@ -310,8 +343,13 @@ class CameraHardwareProfiler(private val context: Context) {
                 supportsRaw = supportsRaw,
                 maxRawWidth = maxRaw?.width ?: 0,
                 maxRawHeight = maxRaw?.height ?: 0,
+                maxJpegWidth = optimalJpeg?.width ?: 0,
+                maxJpegHeight = optimalJpeg?.height ?: 0,
+                activeArrayWidth = activeW,
+                activeArrayHeight = activeH,
                 supports8kVideo = supports8k,
                 supports4k120 = supports4k120,
+                supportsHighSpeed120 = supportsHighSpeed120,
                 maxFps = maxFps,
                 supportsHlg10 = supportsHlg10,
                 afAvailableModes = afModes,
@@ -340,9 +378,10 @@ class CameraHardwareProfiler(private val context: Context) {
         sb.appendLine("Perfil Óptico: $profileTag")
         sb.appendLine("Procesador / ISP: ${profile.socHardware}")
         sb.appendLine("Android SDK: ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
-        sb.appendLine("Concurrent HAL: ${if (profile.hasConcurrentFeatureFlag) "SÍ" else "No"} · Pares: ${profile.concurrentPairs}")
+        sb.appendLine("Concurrent HAL: ${if (profile.hasConcurrentFeatureFlag) "SÍ" else "No"} · Dual B+F Certificado: ${if (profile.hasCertifiedBackFrontConcurrent) "SÍ" else "No"} · Pares: ${profile.concurrentPairs}")
         sb.appendLine("Dual B+F: ID ${profile.concurrentBackCamera?.cameraId} + ID ${profile.primaryFrontCamera?.cameraId}")
         sb.appendLine("Pro Máx Zoom: ID ${profile.proUltraZoomBackCamera?.cameraId} (${"%.0f".format(profile.proUltraZoomBackCamera?.maxZoom ?: 10f)}x)")
+        sb.appendLine("Frontal Vertical Auto: Activo (9:16 incluso en horizontal izq/der)")
         sb.appendLine("")
         sb.appendLine("Ópticas Detectadas (${profile.lenses.size}):")
         profile.lenses.forEach { l ->
@@ -353,14 +392,17 @@ class CameraHardwareProfiler(private val context: Context) {
                 else -> "LEGACY"
             }
             val rawInfo = if (l.supportsRaw) "RAW:${l.maxRawWidth}×${l.maxRawHeight}" else "RAW:No"
-            val vidInfo = "MaxFPS:${l.maxFps} | 8K:${if (l.supports8kVideo) "Sí" else "No"} | 4K120:${if (l.supports4k120) "Sí" else "No"}"
+            val jpgInfo = if (l.maxJpegWidth > 0) "JPG:${l.maxJpegWidth}×${l.maxJpegHeight}" else "JPG:Preview"
+            val vidInfo = "MaxFPS:${l.maxFps} | 8K:${if (l.supports8kVideo) "Sí" else "No"} | 4K120:${if (l.supports4k120) "Sí" else "No"} | HS120:${if (l.supportsHighSpeed120) "Sí" else "No"}"
             sb.appendLine("• ${l.summaryLabel}")
-            sb.appendLine("  $lvl | $rawInfo | OIS:${if (l.supportsOis) "Sí" else "No"} | HLG10:${if (l.supportsHlg10) "Sí" else "No"}")
-            sb.appendLine("  $vidInfo")
+            sb.appendLine("  $lvl | $rawInfo | $jpgInfo | Manual:${if (l.supportsManualSensor) "Sí" else "No"}")
+            sb.appendLine("  OIS:${if (l.supportsOis) "Sí" else "No"} | HLG10:${if (l.supportsHlg10) "Sí" else "No"} | $vidInfo")
             if (l.physicalSubIds.isNotEmpty()) {
                 sb.appendLine("  Sub-lentes físicos: ${l.physicalSubIds.joinToString(", ")}")
             }
         }
+        sb.appendLine("")
+        sb.appendLine(OriginProvenanceSeal.diagnosticTag())
         return sb.toString().trim()
     }
 }

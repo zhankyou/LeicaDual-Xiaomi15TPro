@@ -71,11 +71,19 @@ class OpticalZoomRulerView(
     private val tmpRect = RectF()
 
     private var activeStandardPresets: List<FocalPreset> = Xiaomi15TProOptics.STANDARD_PRESETS
+    private var activeMasterPresets: List<FocalPreset> = Xiaomi15TProOptics.MASTER_LENS_PRESETS
     private val detents = floatArrayOf(0.5f, 0.6f, 1.0f, 2.0f, 3.0f, 5.0f, 10.0f, 20.0f, 50.0f, 100.0f)
 
     fun setStandardPresets(presets: List<FocalPreset>) {
         if (presets.size == 4) {
             activeStandardPresets = presets
+            invalidate()
+        }
+    }
+
+    fun setMasterPresets(presets: List<FocalPreset>) {
+        if (presets.size == 4) {
+            activeMasterPresets = presets
             invalidate()
         }
     }
@@ -168,7 +176,7 @@ class OpticalZoomRulerView(
     }
 
     private fun handleCompactTap(tapX: Float, w: Float) {
-        val presets = if (isMasterLens) Xiaomi15TProOptics.MASTER_LENS_PRESETS else activeStandardPresets
+        val presets = if (isMasterLens) activeMasterPresets else activeStandardPresets
         // Layout: 4 preset slots + divider + 1 'M' slot = 5 slots
         val slotW = w / 5f
         val idx = (tapX / slotW).toInt().coerceIn(0, 4)
@@ -201,7 +209,7 @@ class OpticalZoomRulerView(
     }
 
     private fun drawCompactFocalPill(canvas: Canvas, w: Float, h: Float) {
-        val presets = if (isMasterLens) Xiaomi15TProOptics.MASTER_LENS_PRESETS else activeStandardPresets
+        val presets = if (isMasterLens) activeMasterPresets else activeStandardPresets
         val slotW = w / 5f
         val cy = h * 0.5f
         val pillR = (h * 0.5f - 4.5f * density).coerceAtLeast(12f * density)

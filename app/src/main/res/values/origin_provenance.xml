@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Open-source authorship & non-commercial attribution metadata -->
+    <string name="origin_creators" translatable="false">Pecorine &amp; zhankyou</string>
+    <string name="origin_repository" translatable="false">https://github.com/zhankyou</string>
+    <string name="origin_free_notice" translatable="false">Original Creators: Pecorine &amp; zhankyou | https://github.com/zhankyou | Free Open-Source APK (100% Gratis / Not For Sale)</string>
+    <string name="origin_seal_sha256" translatable="false">46172e036da3a10622891c76bbde2de5f5c87efc9ac55b5d7f1efb2b06681a25</string>
+</resources>

@@ -1,3 +1,8 @@
 -dontobfuscate
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 -keep class com.hyperdualcam.xiaomi15tpro.** { *; }
+-keep class com.hyperdualcam.xiaomi15tpro.OriginProvenanceSeal { *; }
+-keepclassmembers class com.hyperdualcam.xiaomi15tpro.Xiaomi15TProOptics { *; }
+-keepclassmembers class com.hyperdualcam.xiaomi15tpro.CameraHardwareProfiler$Companion { *; }
+-keepclassmembers class com.hyperdualcam.xiaomi15tpro.DualGlCompositor$Companion { *; }
+-keepclassmembers class com.hyperdualcam.xiaomi15tpro.DualVideoRecorder$Companion { *; }
