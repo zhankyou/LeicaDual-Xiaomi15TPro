@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DualLens Pro v4.0 — Interactive UIX Showcase</title>
+  <style>
+    :root {
+      --bg: #07090f;
+      --gold: #f5c451;
+      --red: #e2001a;
+      --emerald: #34d399;
+      --indigo: #6366f1;
+      --glass-border: rgba(255, 255, 255, 0.18);
+      --text: rgba(255, 255, 255, 0.96);
+      --muted: rgba(255, 255, 255, 0.62);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(600px circle at 15% 15%, rgba(245, 196, 81, 0.16), transparent 60%),
+        radial-gradient(560px circle at 85% 20%, rgba(226, 0, 26, 0.16), transparent 58%),
+        radial-gradient(640px circle at 50% 90%, rgba(99, 102, 241, 0.22), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 28px 16px 48px;
+      gap: 24px;
+    }
+    .hero { text-align: center; max-width: 780px; }
+    .hero h1 { font-size: 2rem; letter-spacing: -0.03em; margin-bottom: 8px; }
+    .hero h1 span { color: var(--gold); }
+    .hero p { color: var(--muted); font-size: 0.95rem; line-height: 1.5; }
+    .pill-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
+    .pill {
+      padding: 6px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: rgba(255,255,255,0.08); border: 1px solid var(--glass-border);
+      backdrop-filter: blur(12px); color: var(--text);
+    }
+    .pill.gold { color: var(--gold); border-color: rgba(245,196,81,0.5); background: rgba(245,196,81,0.14); }
+    .stage { display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 28px; width: 100%; max-width: 1100px; }
+    .controls-panel {
+      width: 320px; padding: 18px; border-radius: 24px;
+      background: linear-gradient(155deg, rgba(255,255,255,0.10), rgba(14,18,28,0.82));
+      border: 1px solid var(--glass-border); backdrop-filter: blur(18px);
+      box-shadow: 0 18px 48px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.22);
+    }
+    .controls-panel h3 { font-size: 0.85rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--gold); margin-bottom: 12px; }
+    .tab-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
+    .btn-neumo {
+      cursor: pointer; border: 1px solid rgba(255,255,255,0.14); color: var(--text);
+      padding: 10px 12px; border-radius: 14px; font-weight: 600; font-size: 0.84rem;
+      background: linear-gradient(145deg, rgba(34,40,56,0.9), rgba(15,19,28,0.95));
+      box-shadow: 4px 4px 12px rgba(0,0,0,0.5), -2px -2px 8px rgba(255,255,255,0.06);
+      transition: transform 0.18s cubic-bezier(.34,1.56,.64,1), border-color 0.2s, background 0.2s;
+    }
+    .btn-neumo:active { transform: scale(0.94); }
+    .btn-neumo.active { border-color: rgba(245,196,81,0.75); color: var(--gold); background: rgba(245,196,81,0.16); }
+    .motion-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 0.76rem; color: var(--muted); }
+    .motion-item { padding: 7px 9px; border-radius: 10px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); }
+    .motion-item b { color: var(--text); }
+
+    /* Realistic 9:16 Phone Mockup */
+    .phone {
+      width: 360px; height: 740px; border-radius: 42px; position: relative; overflow: hidden;
+      border: 6px solid #1b202d;
+      box-shadow: 0 28px 80px rgba(0,0,0,0.72), 0 0 0 1px rgba(255,255,255,0.14);
+      background:
+        radial-gradient(280px circle at 25% 22%, rgba(245,196,81,0.22), transparent 60%),
+        radial-gradient(260px circle at 82% 30%, rgba(226,0,26,0.20), transparent 58%),
+        radial-gradient(300px circle at 50% 80%, rgba(99,102,241,0.28), transparent 60%),
+        #0b0e16;
+      perspective: 1000px;
+    }
+    .viewfinder-bg {
+      position: absolute; inset: 0;
+      background: url('mockups/viewfinder_duallens.jpg') center/cover no-repeat;
+      transition: filter 0.3s ease, transform 0.3s ease;
+    }
+    .viewfinder-bg.blurred { filter: blur(14px) brightness(0.65); transform: scale(1.04); }
+    .hud-layer { position: absolute; inset: 0; padding: 18px 14px 20px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
+    .hud-layer > * { pointer-events: auto; }
+    .parallax { transition: transform 0.12s ease-out; }
+    .glass-capsule {
+      align-self: center; display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+      border-radius: 999px; background: rgba(14,18,28,0.52); backdrop-filter: blur(16px);
+      border: 1px solid rgba(255,255,255,0.24); font-size: 0.78rem; font-weight: 700;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+    .pip-box {
+      position: absolute; top: 76px; right: 16px; width: 96px; height: 132px; border-radius: 18px;
+      border: 2px solid rgba(255,255,255,0.8); overflow: hidden;
+      background: linear-gradient(160deg, #273248, #121622);
+      display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px;
+      font-size: 0.68rem; font-weight: 700; color: var(--gold);
+      box-shadow: 0 12px 28px rgba(0,0,0,0.5); transition: all 0.28s cubic-bezier(.34,1.56,.64,1);
+    }
+    .dock { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+    .zoom-pill {
+      display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 999px;
+      background: rgba(14,18,28,0.58); backdrop-filter: blur(16px); border: 1px solid rgba(255,255,255,0.22);
+    }
+    .z-btn {
+      width: 34px; height: 28px; border-radius: 999px; border: none; background: transparent;
+      color: var(--text); font-size: 0.74rem; font-weight: 700; cursor: pointer;
+      transition: transform 0.2s cubic-bezier(.34,1.56,.64,1), background 0.2s;
+    }
+    .z-btn.active { background: #fff; color: #0a0d14; transform: scale(1.06); }
+    .focal-readout { font-size: 0.76rem; font-variant-numeric: tabular-nums; font-weight: 700; color: var(--gold); }
+    .shutter-bar {
+      width: 100%; height: 66px; border-radius: 34px; padding: 0 16px;
+      display: flex; align-items: center; justify-content: space-between;
+      background: rgba(14,18,28,0.62); backdrop-filter: blur(18px); border: 1px solid rgba(255,255,255,0.22);
+    }
+    .shutter-btn {
+      width: 60px; height: 60px; border-radius: 50%; border: 3px solid #e5e7eb;
+      background: radial-gradient(circle at 35% 30%, #ff3b4f, var(--red));
+      box-shadow: 0 0 22px rgba(226,0,26,0.45), inset 0 2px 4px rgba(255,255,255,0.35);
+      cursor: pointer; transition: transform 0.16s ease, border-radius 0.22s ease;
+    }
+    .shutter-btn:active { transform: scale(0.92); }
+    .shutter-btn.rec { border-radius: 16px; transform: scale(0.74); }
+
+    /* Bento Overlay Sheets (Zoom out + Blur in + Tilt in + Shrink header) */
+    .sheet {
+      position: absolute; left: 10px; right: 10px; bottom: 14px; max-height: 560px;
+      border-radius: 26px; padding: 12px 12px 14px; display: none; flex-direction: column;
+      background:
+        radial-gradient(240px circle at 18% 12%, rgba(245,196,81,0.22), transparent 55%),
+        radial-gradient(220px circle at 85% 20%, rgba(226,0,26,0.18), transparent 55%),
+        radial-gradient(260px circle at 50% 90%, rgba(99,102,241,0.24), transparent 60%),
+        rgba(12,15,24,0.92);
+      border: 1px solid rgba(255,255,255,0.24); backdrop-filter: blur(20px);
+      box-shadow: 0 20px 56px rgba(0,0,0,0.68);
+      animation: zoomBlurIn 0.28s cubic-bezier(.16,1,.3,1);
+    }
+    .sheet.open { display: flex; }
+    @keyframes zoomBlurIn {
+      from { opacity: 0; transform: scale(1.06) translateY(18px); filter: blur(10px); }
+      to { opacity: 1; transform: scale(1) translateY(0); filter: blur(0); }
+    }
+    .shrink-hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 4px 10px; transition: all 0.18s ease;
+    }
+    .shrink-hdr.shrunk { padding-bottom: 4px; }
+    .shrink-hdr h2 { font-size: 1.05rem; transition: transform 0.18s ease; transform-origin: left center; }
+    .shrink-hdr.shrunk h2 { transform: scale(0.86); }
+    .shrink-hdr small { display: block; font-size: 0.68rem; color: var(--muted); transition: opacity 0.18s; }
+    .shrink-hdr.shrunk small { opacity: 0; height: 0; overflow: hidden; }
+    .sheet-scroll { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+    .bento-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .bento-card {
+      padding: 10px; border-radius: 16px;
+      background: linear-gradient(155deg, rgba(255,255,255,0.12), rgba(13,17,26,0.72));
+      border: 1px solid rgba(255,255,255,0.18);
+      box-shadow: 4px 6px 16px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.2);
+      animation: tiltStackIn 0.34s cubic-bezier(.16,1,.3,1) backwards;
+    }
+    .bento-card:nth-child(2) { animation-delay: 0.05s; }
+    @keyframes tiltStackIn {
+      from { opacity: 0; transform: rotateX(12deg) translateY(20px) scale(0.96); }
+      to { opacity: 1; transform: rotateX(0deg) translateY(0) scale(1); }
+    }
+    .bento-card h4 { font-size: 0.64rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 7px; }
+    .seg { display: flex; gap: 4px; background: rgba(0,0,0,0.32); padding: 3px; border-radius: 11px; }
+    .seg button {
+      flex: 1; border: none; border-radius: 8px; padding: 6px 4px; font-size: 0.68rem; font-weight: 700;
+      background: transparent; color: var(--text); cursor: pointer;
+    }
+    .seg button.on { background: rgba(245,196,81,0.22); color: var(--gold); border: 1px solid rgba(245,196,81,0.6); }
+
+    /* Gallery Cards (Preview + Send + Delete) */
+    .gal-thumb { height: 84px; border-radius: 11px; background-size: cover; background-position: center; position: relative; margin-bottom: 6px; cursor: pointer; }
+    .gal-badge { position: absolute; top: 5px; right: 5px; padding: 2px 6px; border-radius: 6px; font-size: 0.6rem; font-weight: 800; background: rgba(0,0,0,0.72); }
+    .gal-acts { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; margin-top: 6px; }
+    .gal-acts button {
+      border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.08);
+      color: var(--text); border-radius: 9px; padding: 5px 0; font-size: 0.66rem; font-weight: 700; cursor: pointer;
+    }
+    .gal-acts button.del { background: rgba(226,0,26,0.22); border-color: rgba(248,113,113,0.55); color: #fca5a5; }
+    .toast {
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+      padding: 10px 18px; border-radius: 999px; background: rgba(16,20,30,0.92);
+      border: 1px solid rgba(245,196,81,0.55); color: var(--gold); font-size: 0.82rem; font-weight: 600;
+      opacity: 0; pointer-events: none; transition: opacity 0.25s;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1><span>DualLens Pro</span> v4.0 — Interactive UIX Showcase</h1>
+    <p>Bento Grid · Glassmorphism · Neumorphism · Gradient Mesh · Gyro Parallax + 8 Motion Mechanics.<br/>100% Free & Open-Source Software by <strong>Pecorine</strong> &amp; <strong>zhankyou</strong>.</p>
+    <div class="pill-strip">
+      <span class="pill gold">1. Zoom Out</span><span class="pill gold">2. Blur In</span><span class="pill gold">3. Snap</span><span class="pill gold">4. Stacking</span>
+      <span class="pill">5. Shrink Header</span><span class="pill">6. Tilt In</span><span class="pill">7. Count Up</span><span class="pill">8. Mask Reveal</span>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="controls-panel">
+      <h3>Explorar Pantallas</h3>
+      <div class="tab-btns">
+        <button class="btn-neumo active" onclick="openTab('viewfinder', this)">Visor Dual</button>
+        <button class="btn-neumo" onclick="openTab('settings', this)">Bento Studio</button>
+        <button class="btn-neumo" onclick="openTab('gallery', this)">Galería (3 Acc.)</button>
+        <button class="btn-neumo" onclick="openTab('privacy', this)">Privacidad</button>
+      </div>
+      <h3>Sistemas Aplicados</h3>
+      <div class="motion-list">
+        <div class="motion-item"><b>Bento Grid</b><br/>Ajustes y Galería</div>
+        <div class="motion-item"><b>Glassmorphism</b><br/>OpenGL Blur 60fps</div>
+        <div class="motion-item"><b>Neumorphism</b><br/>Botones táctiles</div>
+        <div class="motion-item"><b>Gradient Mesh</b><br/>Fondo Cinema</div>
+        <div class="motion-item"><b>Parallax</b><br/>Mueve el mouse</div>
+        <div class="motion-item"><b>Voz STFT</b><br/>Ruido + Voz NR+</div>
+      </div>
+    </div>
+
+    <div class="phone" id="phone">
+      <div class="viewfinder-bg" id="vfBg"></div>
+      <div class="pip-box parallax" id="pipBox">FRONT 9:16</div>
+      <div class="hud-layer">
+        <div class="glass-capsule parallax" id="topCap">
+          <span>B+F</span><span>·</span><span>PiP</span><span>·</span><span style="color:var(--gold)">VIV</span><span>·</span><span>NR+</span>
+        </div>
+        <div class="dock">
+          <div class="focal-readout" id="focalCount">23mm f/1.62</div>
+          <div class="zoom-pill parallax" id="zoomPill">
+            <button class="z-btn" onclick="setZoom(15,'f/2.2',this)">0.6x</button>
+            <button class="z-btn active" onclick="setZoom(23,'f/1.62',this)">1x</button>
+            <button class="z-btn" onclick="setZoom(46,'f/1.62',this)">2x</button>
+            <button class="z-btn" onclick="setZoom(115,'f/3.0',this)">5x</button>
+          </div>
+          <div class="shutter-bar">
+            <button class="btn-neumo" style="padding:7px 10px" onclick="openTab('gallery')">Gal</button>
+            <button class="shutter-btn" id="shutter" onclick="toggleRec()"></button>
+            <button class="btn-neumo" style="padding:7px 10px;color:var(--gold)" onclick="openTab('settings')">PRO</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bento Settings Sheet -->
+      <div class="sheet" id="sheet-settings">
+        <div class="shrink-hdr" id="hdr-settings">
+          <div><h2>DualLens Studio</h2><small>Bento Grid · Haz scroll para Shrink Header</small></div>
+          <span class="pill gold" id="bitrateBadge">120 Mbps</span>
+        </div>
+        <div class="sheet-scroll" onscroll="handleShrink(this,'hdr-settings')">
+          <div class="bento-row">
+            <div class="bento-card"><h4>Formato</h4><div class="seg"><button class="on" onclick="pickSeg(this)">MP4</button><button onclick="pickSeg(this)">Master</button><button onclick="pickSeg(this)">WebM</button></div></div>
+            <div class="bento-card"><h4>Dual Files</h4><div class="seg"><button class="on" onclick="pickSeg(this)">3 VID</button><button onclick="pickSeg(this)">1</button><button onclick="pickSeg(this)">2</button></div></div>
+          </div>
+          <div class="bento-card">
+            <h4>Resolución y Bitrate (Count Up)</h4>
+            <div class="seg" style="margin-bottom:6px"><button onclick="pickSeg(this);rollBitrate(50)">1080p60</button><button class="on" onclick="pickSeg(this);rollBitrate(120)">4K30</button><button onclick="pickSeg(this);rollBitrate(160)">4K120</button><button onclick="pickSeg(this);rollBitrate(200)">8K30</button></div>
+          </div>
+          <div class="bento-row">
+            <div class="bento-card"><h4>Audio Voz</h4><div class="seg"><button onclick="pickSeg(this)">OFF</button><button class="on" onclick="pickSeg(this)">NR+</button><button onclick="pickSeg(this)">Voz</button></div></div>
+            <div class="bento-card"><h4>Estabilización</h4><div class="seg"><button class="on" onclick="pickSeg(this)">OIS</button><button onclick="pickSeg(this)">EIS</button><button onclick="pickSeg(this)">OFF</button></div></div>
+          </div>
+          <div class="bento-row">
+            <div class="bento-card" style="cursor:pointer" onclick="showToast('Camera2 LEVEL_3 · NoiseSuppressor HW: SÍ')"><h4>Diagnóstico</h4><b style="font-size:0.78rem">Sensores & DSP ▸</b></div>
+            <div class="bento-card" style="cursor:pointer" onclick="openTab('privacy')"><h4>Seguridad</h4><b style="font-size:0.78rem;color:var(--emerald)">Privacidad 100%</b></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Visual Bento Gallery Sheet -->
+      <div class="sheet" id="sheet-gallery">
+        <div class="shrink-hdr" id="hdr-gallery">
+          <div><h2>Galería DualLens</h2><small>Previsualizar · Enviar · Borrar</small></div>
+          <span class="pill gold" id="galCount">4 archivos</span>
+        </div>
+        <div class="sheet-scroll" onscroll="handleShrink(this,'hdr-gallery')" id="galGrid"></div>
+      </div>
+
+      <!-- Privacy & Security Sheet -->
+      <div class="sheet" id="sheet-privacy">
+        <div class="shrink-hdr"><div><h2>Privacidad y Seguridad</h2><small>100% Procesamiento Local · Sin Internet</small></div><span class="pill" style="color:var(--emerald)">LOCAL</span></div>
+        <div class="sheet-scroll">
+          <div class="bento-card"><h4>Cero Rastreo</h4><p style="font-size:0.76rem;color:var(--muted);line-height:1.45">DualLens Pro procesa video, filtros GPU, belleza y aislamiento de voz STFT únicamente en tu teléfono. Sin servidores ni SDKs de terceros.</p></div>
+          <div class="bento-card"><h4>Control Total</h4><p style="font-size:0.76rem;color:var(--muted);line-height:1.45">Previsualiza, comparte o elimina permanentemente tus capturas con Android Scoped Storage (MediaStore).</p></div>
+          <div class="bento-card"><h4>Software Libre</h4><p style="font-size:0.76rem;color:var(--gold);line-height:1.45">Creado por Pecorine &amp; zhankyou (https://github.com/zhankyou) · 100% Gratis.</p></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let items = [
+      { id: 1, title: 'Combinado 4K30', badge: 'MP4', dur: '00:42', img: 'mockups/viewfinder_duallens.jpg' },
+      { id: 2, title: 'Master Pro', badge: 'MASTER', dur: '01:18', img: 'mockups/bento_settings_studio.jpg' },
+      { id: 3, title: 'Frontal 9:16', badge: 'WEBM', dur: '00:25', img: 'mockups/bento_gallery_actions.jpg' },
+      { id: 4, title: 'Foto HD 14-bit', badge: 'RAW', dur: 'DNG', img: 'mockups/viewfinder_duallens.jpg' }
+    ];
+    let curFocal = 23, curBr = 120;
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg; t.classList.add('show');
+      clearTimeout(t._tm); t._tm = setTimeout(() => t.classList.remove('show'), 2200);
+    }
+
+    function openTab(name, btn) {
+      document.querySelectorAll('.tab-btns .btn-neumo').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      document.querySelectorAll('.sheet').forEach(s => s.classList.remove('open'));
+      const bg = document.getElementById('vfBg');
+      if (name === 'viewfinder') { bg.classList.remove('blurred'); return; }
+      bg.classList.add('blurred');
+      const el = document.getElementById('sheet-' + name);
+      if (el) el.classList.add('open');
+      if (name === 'gallery') renderGallery();
+    }
+
+    function renderGallery() {
+      document.getElementById('galCount').textContent = items.length + (items.length === 1 ? ' archivo' : ' archivos');
+      const grid = document.getElementById('galGrid');
+      grid.innerHTML = '';
+      for (let i = 0; i < items.length; i += 2) {
+        const row = document.createElement('div');
+        row.className = 'bento-row';
+        items.slice(i, i + 2).forEach(it => {
+          const c = document.createElement('div');
+          c.className = 'bento-card';
+          c.innerHTML = `
+            <div class="gal-thumb" style="background-image:url('${it.img}')" onclick="showToast('Previsualizando ${it.title} (${it.badge})')">
+              <span class="gal-badge">${it.badge} · ${it.dur}</span>
+            </div>
+            <b style="font-size:0.74rem">${it.title}</b>
+            <div class="gal-acts">
+              <button onclick="showToast('Previsualizando ${it.title}')">Ver</button>
+              <button style="color:var(--gold)" onclick="showToast('Enviando ${it.title}...')">Enviar</button>
+              <button class="del" onclick="deleteItem(${it.id})">Borrar</button>
+            </div>`;
+          row.appendChild(c);
+        });
+        grid.appendChild(row);
+      }
+      if (!items.length) grid.innerHTML = '<div class="bento-card"><h4>Vacío</h4><p style="font-size:0.76rem;color:var(--muted)">Sin capturas restantes.</p></div>';
+    }
+
+    function deleteItem(id) {
+      items = items.filter(x => x.id !== id);
+      renderGallery();
+      showToast('Archivo eliminado de la galería');
+    }
+
+    function setZoom(targetMm, ap, btn) {
+      document.querySelectorAll('.z-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      animateNumber(curFocal, targetMm, 260, v => {
+        document.getElementById('focalCount').textContent = `${Math.round(v)}mm ${ap}`;
+      });
+      curFocal = targetMm;
+    }
+
+    function rollBitrate(target) {
+      animateNumber(curBr, target, 300, v => {
+        document.getElementById('bitrateBadge').textContent = `${Math.round(v)} Mbps`;
+      });
+      curBr = target;
+    }
+
+    function animateNumber(from, to, ms, cb) {
+      const start = performance.now();
+      function step(now) {
+        const p = Math.min(1, (now - start) / ms);
+        const eased = 1 - Math.pow(1 - p, 3);
+        cb(from + (to - from) * eased);
+        if (p < 1) requestAnimationFrame(step);
+      }
+      requestAnimationFrame(step);
+    }
+
+    function pickSeg(btn) {
+      btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('on'));
+      btn.classList.add('on');
+    }
+    function handleShrink(sc, hdrId) {
+      document.getElementById(hdrId).classList.toggle('shrunk', sc.scrollTop > 22);
+    }
+    function toggleRec() {
+      const s = document.getElementById('shutter');
+      s.classList.toggle('rec');
+      showToast(s.classList.contains('rec') ? 'Grabando Dual (3 VID · Voz NR+)...' : 'Grabación guardada en Galería');
+    }
+
+    // Smooth Parallax driven by cursor over phone frame
+    const phone = document.getElementById('phone');
+    phone.addEventListener('mousemove', e => {
+      const r = phone.getBoundingClientRect();
+      const nx = ((e.clientX - r.left) / r.width - 0.5) * 10;
+      const ny = ((e.clientY - r.top) / r.height - 0.5) * 8;
+      document.querySelectorAll('.parallax').forEach((el, i) => {
+        const depth = 0.6 + i * 0.25;
+        el.style.transform = `translate(${(-nx * depth).toFixed(1)}px, ${(-ny * depth).toFixed(1)}px)`;
+      });
+    });
+    phone.addEventListener('mouseleave', () => {
+      document.querySelectorAll('.parallax').forEach(el => el.style.transform = 'translate(0,0)');
+    });
+  </script>
+</body>
+</html>

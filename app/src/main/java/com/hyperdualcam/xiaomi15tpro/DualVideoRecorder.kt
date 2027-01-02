@@ -1,9 +1,11 @@
 package com.hyperdualcam.xiaomi15tpro
 
 import android.annotation.SuppressLint
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -65,6 +67,47 @@ class DualVideoRecorder(
         val durationMs: Long = 0L,
         val dateAddedSec: Long = System.currentTimeMillis() / 1000L
     )
+
+    sealed class DeleteResult {
+        object Deleted : DeleteResult()
+        data class NeedsUserApproval(val intentSender: IntentSender) : DeleteResult()
+        data class Failed(val reason: String) : DeleteResult()
+    }
+
+    /**
+     * Deletes a photo or video cleanly from MediaStore with Android 10–16 Scoped Storage compliance.
+     * Returns [DeleteResult.NeedsUserApproval] when the system requires user confirmation dialog (API 29/30+).
+     */
+    fun deleteMediaItem(uri: Uri): DeleteResult {
+        return try {
+            val rows = context.contentResolver.delete(uri, null, null)
+            if (rows > 0) {
+                DeleteResult.Deleted
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pending = MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
+                DeleteResult.NeedsUserApproval(pending.intentSender)
+            } else {
+                DeleteResult.Failed("No se pudo eliminar el archivo")
+            }
+        } catch (sec: SecurityException) {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                    try {
+                        val pending = MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
+                        DeleteResult.NeedsUserApproval(pending.intentSender)
+                    } catch (t: Throwable) {
+                        DeleteResult.Failed(t.localizedMessage ?: "Permiso denegado al borrar")
+                    }
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException -> {
+                    DeleteResult.NeedsUserApproval(sec.userAction.actionIntent.intentSender)
+                }
+                else -> DeleteResult.Failed("Sin permisos para eliminar este archivo")
+            }
+        } catch (t: Throwable) {
+            DeleteResult.Failed(t.localizedMessage ?: "Error eliminando archivo")
+        }
+    }
 
     private class StreamEncoderPipe(
         val tag: String,

@@ -73,12 +73,12 @@ enum class LeicaColorProfile(
     val dotColor: Int,
     val isLeicaBank: Boolean
 ) {
-    // Leica Color Science Bank
-    LEICA_VIBRANT("Leica Vibrant", "VIV", 1, "Microcontraste vivo y colores intensos", 0xFFE2001A.toInt(), true),
-    LEICA_AUTHENTIC("Leica Authentic", "AUT", 2, "Tonos clásicos, sombras orgánicas y viñeteo óptico", 0xFFF5C451.toInt(), true),
-    LEICA_MONOCHROME("Leica Monochrome", "B&W", 3, "Blanco y negro alto contraste haluro de plata", 0xFFE2E8F0.toInt(), true),
-    LEICA_SEPIA("Leica Sepia", "SEP", 5, "Película clásica cálida tono sepia", 0xFFD99B52.toInt(), true),
-    LEICA_BLUE("Leica Blue", "BLU", 6, "Sombras frías cian con carácter nocturno", 0xFF38BDF8.toInt(), true),
+    // Cinema Signature Color Bank (trademark-safe naming)
+    LEICA_VIBRANT("Cinema Vibrant", "VIV", 1, "Microcontraste vivo y colores intensos", 0xFFE2001A.toInt(), true),
+    LEICA_AUTHENTIC("Classic Authentic", "AUT", 2, "Tonos clásicos, sombras orgánicas y viñeteo óptico", 0xFFF5C451.toInt(), true),
+    LEICA_MONOCHROME("Silver Monochrome", "B&W", 3, "Blanco y negro alto contraste haluro de plata", 0xFFE2E8F0.toInt(), true),
+    LEICA_SEPIA("Vintage Sepia", "SEP", 5, "Película clásica cálida tono sepia", 0xFFD99B52.toInt(), true),
+    LEICA_BLUE("Nocturne Blue", "BLU", 6, "Sombras frías cian con carácter nocturno", 0xFF38BDF8.toInt(), true),
 
     // Normal & Standard Cinema Filters Bank
     NATURAL("Normal Neutro", "STD", 0, "Respuesta limpia nativa del sensor", 0xFF94A3B8.toInt(), false),
@@ -154,10 +154,10 @@ object Xiaomi15TProOptics {
     )
 
     val STANDARD_PRESETS = listOf(
-        FocalPreset(0.6f, "0.6x", "15mm", "Leica Ultra-Wide f/2.2"),
-        FocalPreset(1.0f, "1x", "23mm", "Summilux Main 50MP f/1.62"),
+        FocalPreset(0.6f, "0.6x", "15mm", "Ultra-Wide f/2.2"),
+        FocalPreset(1.0f, "1x", "23mm", "Main Pro 50MP f/1.62"),
         FocalPreset(2.0f, "2x", "46mm", "Lossless Crop 50MP"),
-        FocalPreset(5.0f, "5x", "115mm", "Leica Pro Telephoto 50MP f/3.0")
+        FocalPreset(5.0f, "5x", "115mm", "Pro Telephoto 50MP f/3.0")
     )
 
     val MASTER_LENS_PRESETS = listOf(

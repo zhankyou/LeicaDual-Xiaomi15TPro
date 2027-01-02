@@ -159,20 +159,19 @@ class CameraHardwareProfiler(private val context: Context) {
             ))
 
         val watermarkTitle = when {
-            isXiaomi15TPro -> "XIAOMI 15T PRO"
-            modelUpper.startsWith(mfgUpper) -> modelUpper
-            else -> "$mfgUpper $modelUpper".trim()
+            modelUpper.isNotEmpty() && modelUpper.startsWith(mfgUpper) -> modelUpper
+            modelUpper.isNotEmpty() -> "$mfgUpper $modelUpper".trim()
+            else -> "DUALLENS PRO"
         }
 
         val watermarkBadge = when {
-            isXiaomi15TPro -> "15T"
+            isXiaomi15TPro -> "PRO"
             isXiaomiLeicaFlagship -> "PRO"
-            isXiaomiFamily -> "MI"
             else -> "DUAL"
         }
 
-        val safeModelTag = modelUpper.replace(Regex("[^A-Z0-9]+"), "").take(12).ifEmpty { "Android" }
-        val filePrefix = if (isXiaomi15TPro) "15TPro" else safeModelTag
+        val safeModelTag = modelUpper.replace(Regex("[^A-Z0-9]+"), "").take(12).ifEmpty { "DualLens" }
+        val filePrefix = "DualLens_$safeModelTag"
 
         return HardwareProfile(
             deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
@@ -372,10 +371,9 @@ class CameraHardwareProfiler(private val context: Context) {
     fun formatDiagnosticReport(profile: HardwareProfile): String {
         val sb = StringBuilder()
         val profileTag = when {
-            profile.isXiaomi15TPro -> "Xiaomi Leica 15T Pro (Calibrado)"
-            profile.isXiaomiLeicaFlagship -> "Xiaomi Leica Series"
-            profile.isXiaomiFamily -> "Xiaomi / HyperOS"
-            else -> "Android Camera2 Universal"
+            profile.isXiaomi15TPro -> "DualLens Pro · Calibración Óptica Avanzada"
+            profile.isXiaomiLeicaFlagship -> "DualLens Pro · Multi-Lente Flagship"
+            else -> "DualLens Pro · Android Camera2 Universal"
         }
         sb.appendLine("Dispositivo: ${profile.deviceModel}")
         sb.appendLine("Perfil Óptico: $profileTag")

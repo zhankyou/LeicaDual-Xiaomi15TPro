@@ -31,7 +31,7 @@ class HyperDualApp : Application() {
                 val sw = StringWriter()
                 throwable.printStackTrace(PrintWriter(sw))
                 val fullTrace = buildString {
-                    appendLine("LeicaDual 15T Pro v3.2.0 — Diagnóstico de Error")
+                    appendLine("DualLens Pro v4.0.0 — Diagnóstico de Error")
                     appendLine(OriginProvenanceSeal.diagnosticTag())
                     appendLine("Dispositivo: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
                     appendLine("Hilo: ${thread.name}")
@@ -70,7 +70,7 @@ class CrashReportActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Diagnóstico LeicaDual 15T Pro"
+            text = "Diagnóstico DualLens Pro"
             setTextColor(Color.parseColor("#E2001A"))
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD

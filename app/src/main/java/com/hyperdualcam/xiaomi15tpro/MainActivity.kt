@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -50,6 +51,8 @@ class MainActivity : Activity(), SensorEventListener {
 
     companion object {
         private const val REQ_CAMERA_AND_AUDIO = 1001
+        private const val REQ_MEDIA_PREVIEW = 2001
+        private const val REQ_SYSTEM_DELETE_MEDIA = 2002
     }
 
     private enum class ProParamTab(val label: String) {
@@ -99,8 +102,9 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var labelSaveMode: TextView
     private lateinit var dotSaveMode: View
     private lateinit var btnOpticsInfoPill: LinearLayout
-    private lateinit var labelOpticsFocal: TextView
+    private lateinit var labelOpticsFocal: CountUpTextView
     private lateinit var badgeZoomTarget: TextView
+    private var lastDisplayedFocalMm: Int = 23
 
     // Optical Zoom Pill / Expandable Logarithmic Ruler
     private lateinit var zoomRulerShell: FrameLayout
@@ -141,6 +145,8 @@ class MainActivity : Activity(), SensorEventListener {
     private var bottomSafePx: Int = 0
 
     private val recentSavedItems = mutableListOf<DualVideoRecorder.SavedMediaItem>()
+    private var pendingDeleteItem: DualVideoRecorder.SavedMediaItem? = null
+    private lateinit var parallaxController: HudParallaxController
     private var deviceOrientationDegrees: Int = 90
     private var recordingStartMs: Long = 0L
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -181,6 +187,7 @@ class MainActivity : Activity(), SensorEventListener {
 
         topSafePx = dp(44)
         bottomSafePx = dp(32)
+        parallaxController = HudParallaxController(resources.displayMetrics.density)
 
         profiler = CameraHardwareProfiler(this)
         compositor = DualGlCompositor { bins ->
@@ -846,12 +853,10 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             }
         }
-        labelOpticsFocal = TextView(this).apply {
-            text = "23mm f/1.62"
+        labelOpticsFocal = CountUpTextView(this).apply {
             textSize = 10.5f
             setTextColor(GlassTokens.TEXT_PRIMARY)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            fontFeatureSettings = "tnum"
+            setImmediateInt(23, suffix = "mm f/1.62")
         }
         badgeZoomTarget = TextView(this).apply {
             text = "A"
@@ -896,10 +901,8 @@ class MainActivity : Activity(), SensorEventListener {
                 applySelectedZoom(ratio)
             },
             onMasterLensToggled = { isMaster ->
-                val isLeica = cameraController.hardwareProfile?.isXiaomiLeicaFlagship == true
                 showEphemeralBanner(
                     if (isMaster) "Master Lens: 35 / 50 / 90 / 115mm"
-                    else if (isLeica) "Ópticas Leica: 0.6x / 1x / 2x / 5x"
                     else "Ópticas adaptadas al sensor"
                 )
             },
@@ -1007,12 +1010,7 @@ class MainActivity : Activity(), SensorEventListener {
                     }
                     CameraSessionMode.DUAL_BACK_FRONT -> {
                         compositor.swapCameras = !compositor.swapCameras
-                        val rearTitle = if (cameraController.hardwareProfile?.isXiaomiLeicaFlagship == true) {
-                            "Trasera Leica"
-                        } else {
-                            "Cámara trasera"
-                        }
-                        showEphemeralBanner(if (compositor.swapCameras) "Selfie en pantalla principal" else "$rearTitle en pantalla principal")
+                        showEphemeralBanner(if (compositor.swapCameras) "Selfie en pantalla principal" else "Cámara trasera en pantalla principal")
                     }
                 }
             }
@@ -1225,17 +1223,15 @@ class MainActivity : Activity(), SensorEventListener {
         if (proPanelVisible) {
             microContextRow.visibility = View.GONE
             zoomRulerShell.visibility = View.GONE
-            proPanelShell.visibility = View.VISIBLE
-            proPanelShell.alpha = 0f
-            proPanelShell.translationY = dp(14).toFloat()
-            proPanelShell.animate().alpha(1f).translationY(0f).setDuration(180L)
-                .setUpdateListener { syncAllGlassSlotsToGl() }
-                .start()
+            proPanelShell.alpha = 1f
+            proPanelShell.translationY = 0f
+            MotionKit.animateMaskReveal(proPanelShell, originFromRight = true, durationMs = 240L)
             refreshProPanelUi()
         } else {
             proPanelShell.visibility = View.GONE
             microContextRow.visibility = View.VISIBLE
             zoomRulerShell.visibility = View.VISIBLE
+            MotionKit.triggerSnapFeedback(zoomRulerShell, withHaptic = false)
         }
         refreshTopAndBottomUi()
         rootContainer.post { syncAllGlassSlotsToGl() }
@@ -1711,10 +1707,10 @@ class MainActivity : Activity(), SensorEventListener {
             applyLeicaFrame = ms.leicaWatermarkEnabled,
             lensLabel = "${mm}mm  $ap  $modeTag",
             exposureLabel = expStr,
-            brandTitle = profile?.watermarkTitle ?: "XIAOMI 15T PRO",
-            badgeText = profile?.watermarkBadge ?: "15T"
+            brandTitle = profile?.watermarkTitle ?: "DUALLENS PRO",
+            badgeText = profile?.watermarkBadge ?: "DUAL"
         )
-        val filePrefix = profile?.filePrefix ?: "15TPro"
+        val filePrefix = profile?.filePrefix ?: "DualLens"
         val captureGlSnapshot = {
             compositor.requestSnapshot(meta) { bmp ->
                 if (bmp != null) {
@@ -1821,11 +1817,110 @@ class MainActivity : Activity(), SensorEventListener {
             val fresh = videoRecorder.queryRecentAppMedia(24)
             uiHandler.post {
                 if (isFinishing || isDestroyed) return@post
-                if (fresh.isNotEmpty()) {
-                    mergeSavedMedia(fresh)
-                    refreshGalleryThumbnail()
+                recentSavedItems.clear()
+                recentSavedItems.addAll(fresh)
+                refreshGalleryThumbnail()
+                sheetController.showGallerySheet(
+                    topClearancePx = topClear,
+                    bottomDockClearancePx = dockClear,
+                    items = recentSavedItems,
+                    onOpenPreview = { item -> launchMediaPreview(item) },
+                    onDeleteRequested = { item -> handleGalleryDeleteRequest(item) }
+                )
+            }
+        }
+    }
+
+    private fun launchMediaPreview(item: DualVideoRecorder.SavedMediaItem) {
+        try {
+            val previewIntent = Intent(this, MediaPreviewActivity::class.java).apply {
+                putExtra(MediaPreviewActivity.EXTRA_URI, item.uri.toString())
+                putExtra(MediaPreviewActivity.EXTRA_IS_VIDEO, item.isVideo)
+                putExtra(MediaPreviewActivity.EXTRA_TITLE, item.displayName)
+                putExtra(MediaPreviewActivity.EXTRA_ROLE, item.roleLabel)
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(previewIntent, REQ_MEDIA_PREVIEW)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "No se pudo abrir ${item.displayName}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleGalleryDeleteRequest(item: DualVideoRecorder.SavedMediaItem) {
+        thread(isDaemon = true) {
+            when (val res = videoRecorder.deleteMediaItem(item.uri)) {
+                is DualVideoRecorder.DeleteResult.Deleted -> {
+                    uiHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            onMediaItemDeletedLocally(item.uri.toString(), reopenGallery = true)
+                        }
+                    }
                 }
-                sheetController.showGallerySheet(topClear, dockClear, recentSavedItems)
+                is DualVideoRecorder.DeleteResult.NeedsUserApproval -> {
+                    uiHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            pendingDeleteItem = item
+                            try {
+                                @Suppress("DEPRECATION")
+                                startIntentSenderForResult(
+                                    res.intentSender,
+                                    REQ_SYSTEM_DELETE_MEDIA,
+                                    null,
+                                    0,
+                                    0,
+                                    0
+                                )
+                            } catch (_: Throwable) {
+                                pendingDeleteItem = null
+                                Toast.makeText(this, "No se pudo confirmar la eliminación", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+                is DualVideoRecorder.DeleteResult.Failed -> {
+                    uiHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, res.reason, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onMediaItemDeletedLocally(deletedUriStr: String, reopenGallery: Boolean) {
+        recentSavedItems.removeAll { it.uri.toString() == deletedUriStr }
+        refreshGalleryThumbnail()
+        showEphemeralBanner("Archivo eliminado")
+        if (reopenGallery && sheetController.activeSheet == ActiveOverlaySheet.GALLERY_SHEET) {
+            sheetController.dismiss()
+            uiHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    sheetController.showGallerySheet(
+                        topClearancePx = topSafePx + dp(58),
+                        bottomDockClearancePx = computeDockClearancePx(),
+                        items = recentSavedItems,
+                        onOpenPreview = { item -> launchMediaPreview(item) },
+                        onDeleteRequested = { item -> handleGalleryDeleteRequest(item) }
+                    )
+                }
+            }, 170L)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_MEDIA_PREVIEW && resultCode == MediaPreviewActivity.RESULT_DELETED) {
+            val uriStr = data?.getStringExtra(MediaPreviewActivity.EXTRA_DELETED_URI)
+            if (!uriStr.isNullOrEmpty()) {
+                onMediaItemDeletedLocally(uriStr, reopenGallery = false)
+            }
+        } else if (requestCode == REQ_SYSTEM_DELETE_MEDIA) {
+            val item = pendingDeleteItem
+            pendingDeleteItem = null
+            if (resultCode == RESULT_OK && item != null) {
+                onMediaItemDeletedLocally(item.uri.toString(), reopenGallery = true)
             }
         }
     }
@@ -1948,6 +2043,12 @@ class MainActivity : Activity(), SensorEventListener {
                     val hsState = if (cameraController.activeIsHighSpeed) "High-Speed (${cameraController.activeAchievedFps}fps)" else "Regular (${cameraController.activeAchievedFps}fps)"
                     val dualState = if (cameraController.isDualHardwareSupported) "Disponible" else "No soportado (Modo Único)"
                     "$base\n\nFlujos Activos GL:\n• Cám A (Trasera): ${compositor.camAFrameCount} frames\n• Cám B (Frontal/2ª): ${compositor.camBFrameCount} frames\n• Sesión activa: $hsState · Dual: $dualState\n• Audio activo: ${audioNoiseMode.label} (${audioNoiseMode.shortBadge})\n• Formato activo: ${outputFormat.label} · ${cameraController.qualityPreset.shortBadge}\n• Liquid Glass GPU: ${if (compositor.isGlassBackdropActive) "Activo 60fps" else "Fallback Drawable"}"
+                },
+                onOpenPrivacyPolicy = {
+                    sheetController.showPrivacySecuritySheet(
+                        topClearancePx = topSafePx + dp(58),
+                        bottomDockClearancePx = computeDockClearancePx()
+                    )
                 }
             )
         )
@@ -2027,7 +2128,12 @@ class MainActivity : Activity(), SensorEventListener {
             realAperture = activeDesc?.apertures?.firstOrNull(),
             isXiaomi15TPro = is15TPro
         )
-        labelOpticsFocal.text = "${mm}mm $ap"
+        if (mm != lastDisplayedFocalMm) {
+            lastDisplayedFocalMm = mm
+            labelOpticsFocal.animateToInt(mm, suffix = "mm $ap", durationMs = 200L)
+        } else {
+            labelOpticsFocal.setImmediateInt(mm, suffix = "mm $ap")
+        }
 
         badgeZoomTarget.visibility = if (isDualMode) View.VISIBLE else View.GONE
         badgeZoomTarget.text = if (controlSecondaryZoom) "B" else "A"
@@ -2193,6 +2299,21 @@ class MainActivity : Activity(), SensorEventListener {
         monitorOverlay.horizonRollDeg = roll
         if (monitorOverlay.showHorizon) {
             monitorOverlay.postInvalidateOnAnimation()
+        }
+
+        // Subtle gyroscopic micro-parallax depth on floating Glassmorphism HUD capsules
+        if (::parallaxController.isInitialized && ::topCapsule.isInitialized &&
+            sheetController.activeSheet == ActiveOverlaySheet.NONE
+        ) {
+            parallaxController.updateFromGravity(
+                gx,
+                gy,
+                listOf(
+                    topCapsule to 0.65f,
+                    microContextRow to 0.40f,
+                    zoomRulerShell to 0.35f
+                )
+            )
         }
 
         // Hysteresis prevents jitter near 45° or when phone lies flat on a table

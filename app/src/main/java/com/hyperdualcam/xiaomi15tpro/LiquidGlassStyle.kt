@@ -200,7 +200,11 @@ enum class VectorIconType {
     LOCK_CLOSED,
     CHECK_MARK,
     PIP_SHAPE_CYCLE,
-    PIP_SIZE_SCALE
+    PIP_SIZE_SCALE,
+    TRASH_DELETE,
+    SHARE_SEND,
+    PREVIEW_EYE,
+    SHIELD_PRIVACY
 }
 
 /**
@@ -390,6 +394,59 @@ class LiquidVectorIconView(
                 path.moveTo(cx - r * 0.25f, cy + r)
                 path.lineTo(cx - r, cy + r)
                 path.lineTo(cx - r, cy + r * 0.25f)
+                canvas.drawPath(path, strokePaint)
+            }
+
+            VectorIconType.TRASH_DELETE -> {
+                val hw = s * 0.62f
+                val topY = cy - s * 0.45f
+                val botY = cy + s * 0.78f
+                canvas.drawLine(cx - hw * 1.18f, topY, cx + hw * 1.18f, topY, strokePaint)
+                canvas.drawLine(cx - hw * 0.42f, topY - s * 0.30f, cx + hw * 0.42f, topY - s * 0.30f, strokePaint)
+                path.reset()
+                path.moveTo(cx - hw * 0.85f, topY)
+                path.lineTo(cx - hw * 0.70f, botY)
+                path.lineTo(cx + hw * 0.70f, botY)
+                path.lineTo(cx + hw * 0.85f, topY)
+                canvas.drawPath(path, strokePaint)
+                canvas.drawLine(cx - hw * 0.28f, topY + s * 0.25f, cx - hw * 0.22f, botY - s * 0.20f, strokePaint)
+                canvas.drawLine(cx + hw * 0.28f, topY + s * 0.25f, cx + hw * 0.22f, botY - s * 0.20f, strokePaint)
+            }
+
+            VectorIconType.SHARE_SEND -> {
+                val r = s * 0.20f
+                val lx = cx - s * 0.56f
+                val rx = cx + s * 0.56f
+                val ty = cy - s * 0.52f
+                val by = cy + s * 0.52f
+                canvas.drawLine(lx + r, cy - r * 0.5f, rx - r, ty + r * 0.5f, strokePaint)
+                canvas.drawLine(lx + r, cy + r * 0.5f, rx - r, by - r * 0.5f, strokePaint)
+                canvas.drawCircle(lx, cy, r, fillPaint)
+                canvas.drawCircle(rx, ty, r, fillPaint)
+                canvas.drawCircle(rx, by, r, fillPaint)
+            }
+
+            VectorIconType.PREVIEW_EYE -> {
+                val hw = s * 0.88f
+                val hh = s * 0.54f
+                path.reset()
+                path.moveTo(cx - hw, cy)
+                path.quadTo(cx, cy - hh * 1.45f, cx + hw, cy)
+                path.quadTo(cx, cy + hh * 1.45f, cx - hw, cy)
+                canvas.drawPath(path, strokePaint)
+                canvas.drawCircle(cx, cy, s * 0.26f, fillPaint)
+            }
+
+            VectorIconType.SHIELD_PRIVACY -> {
+                val hw = s * 0.72f
+                path.reset()
+                path.moveTo(cx, cy - s * 0.84f)
+                path.lineTo(cx + hw, cy - s * 0.45f)
+                path.lineTo(cx + hw * 0.88f, cy + s * 0.18f)
+                path.quadTo(cx + hw * 0.55f, cy + s * 0.68f, cx, cy + s * 0.88f)
+                path.quadTo(cx - hw * 0.55f, cy + s * 0.68f, cx - hw * 0.88f, cy + s * 0.18f)
+                path.lineTo(cx - hw, cy - s * 0.45f)
+                path.close()
                 canvas.drawPath(path, strokePaint)
             }
         }
